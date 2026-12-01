@@ -124,3 +124,38 @@ def test_fix2_closed_bar_signal_valid_only_for_one_cycle():
     cache["USDJPY"] = sig
     clear_signal_cache(cache, "USDJPY")
     assert "USDJPY" not in cache
+
+
+# ==============================================================================
+# FIX 3: Intra-cycle provisional position tracking for portfolio filters
+# ==============================================================================
+
+def test_fix3_provisional_positions_enforced_within_same_scan_cycle():
+    from core.events import OrderEvent
+    from core.types import OrderSide, OrderType
+    from engines.portfolio_allocator import PortfolioAllocator
+    from live_trade import register_provisional_position
+
+    allocator = PortfolioAllocator(["EURUSD", "GBPUSD", "NZDUSD", "BTCUSD", "ETHUSD"], correlation_lookback=20)
+    # Feed perfectly correlated BTC/ETH prices
+    for i in range(25):
+        allocator.update_prices({"BTCUSD": 60000.0 + i * 100.0, "ETHUSD": 1600.0 + i * 3.0})
+
+    effective = {}
+    ts = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+
+    # 1. Same-cycle BTCUSD BUY + ETHUSD BUY -> CORRELATION_FILTER must block ETHUSD
+    btc_ord = OrderEvent("o1", "BTCUSD", ts, OrderSide.BUY, OrderType.MARKET, 0.01, 62000.0, 61000.0, None)
+    register_provisional_position(effective, "BTCUSD", btc_ord, 62000.0, 500.0)
+    corr_hit, _ = allocator.check_correlation_conflict("ETHUSD", "BUY", effective)
+    assert corr_hit is True
+
+    # 2. Same-cycle EURUSD SELL + GBPUSD SELL -> 3rd LONG_USD (NZDUSD SELL) must hit SECTOR_CAP & USD_CLUSTER_CAP
+    for sym, px in [("EURUSD", 1.10), ("GBPUSD", 1.30)]:
+        ord_ev = OrderEvent(f"o_{sym}", sym, ts, OrderSide.SELL, OrderType.MARKET, 0.1, px, px + 0.01, None)
+        register_provisional_position(effective, sym, ord_ev, px, 0.005)
+
+    sec_hit, _ = allocator.check_sector_risk_limit("NZDUSD", effective, max_positions_per_sector=2)
+    usd_hit, _ = allocator.check_usd_cluster_cap("NZDUSD", "SELL", effective, max_usd_positions=2)
+    assert sec_hit is True
+    assert usd_hit is True

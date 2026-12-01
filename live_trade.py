@@ -144,6 +144,33 @@ def consume_closed_bar_entry_signal(
     return last_signal_events.pop(symbol, None)
 
 
+def register_provisional_position(
+    effective_positions: Dict[str, Position],
+    symbol: str,
+    order_ev: Any,
+    current_price: float,
+    atr: float,
+) -> Position:
+    """
+    Cập nhật vị thế tạm vào effective_positions ngay khi lệnh được duyệt trong cùng chu kỳ quét,
+    để các bộ lọc SECTOR_CAP / USD_CLUSTER / CORRELATION của các mã quét sau nhìn thấy nhau.
+    """
+    side = PositionSide.LONG if order_ev.side.value == "BUY" else PositionSide.SHORT
+    pos = Position(
+        symbol=symbol,
+        side=side,
+        volume=order_ev.volume,
+        entry_price=current_price,
+        entry_time=order_ev.timestamp,
+        current_price=current_price,
+        stop_loss=order_ev.stop_loss,
+        take_profit=order_ev.take_profit,
+        atr_at_entry=atr,
+    )
+    effective_positions[symbol] = pos
+    return pos
+
+
 def main():
     args = parse_args()
     console = Console()
@@ -309,6 +336,8 @@ def main():
 
             # Stage 2: Tính toán trọng số danh mục động từ Carver Allocator
             diversified_weights = allocator.compute_diversified_weights(active_symbols, open_positions)
+            # Bản sao vị thế động trong chu kỳ quét để SECTOR_CAP / USD_CLUSTER / CORRELATION nhìn thấy lệnh duyệt cùng vòng
+            effective_positions: Dict[str, Position] = dict(open_positions)
 
             dashboard_rows = []
             web_assets_data = []
@@ -491,14 +520,14 @@ def main():
                             cooldown_hours=getattr(settings.risk, "anti_streak_cooldown_hours", 12.0),
                         )
                         # 1. Kiểm tra hạn mức ngành (Sector Risk Cap)
-                        sec_exceeded, sec_reason = allocator.check_sector_risk_limit(sym, open_positions, max_positions_per_sector=2)
+                        sec_exceeded, sec_reason = allocator.check_sector_risk_limit(sym, effective_positions, max_positions_per_sector=2)
                         # 2. Kiểm tra phơi nhiễm cụm đồng pha USD (USD Cluster Cap <= 2)
                         usd_exceeded, usd_reason = allocator.check_usd_cluster_cap(
-                            sym, target_side_str, open_positions,
+                            sym, target_side_str, effective_positions,
                             max_usd_positions=settings.risk.max_usd_positions_same_dir
                         )
                         # 3. Kiểm tra xung đột tương quan cao (De-correlation Filter)
-                        corr_conflict, corr_reason = allocator.check_correlation_conflict(sym, target_side_str, open_positions)
+                        corr_conflict, corr_reason = allocator.check_correlation_conflict(sym, target_side_str, effective_positions)
 
                         if cd_blocked:
                             order_status_str = f"[dim magenta]BLOCKED: {cd_reason}[/]"
@@ -534,11 +563,12 @@ def main():
                                 signal=signal_ev,
                                 current_price=curr_bar.close,
                                 account=snapshot,
-                                open_positions=open_positions,
+                                open_positions=effective_positions,
                                 instrument_weight=inst_weight,
                             )
                             if order_ev is not None:
                                 triggered_orders.append((sym, order_ev, curr_bar.close, signal_ev.carver_forecast, signal_ev.atr))
+                                register_provisional_position(effective_positions, sym, order_ev, curr_bar.close, signal_ev.atr)
                                 order_status_str = f"[bold yellow]SIGNAL: {order_ev.side.value} {order_ev.volume:.2f}L[/]"
                             elif risk_reason:
                                 order_status_str = f"[dim red]BLOCKED: {risk_reason}[/]"
