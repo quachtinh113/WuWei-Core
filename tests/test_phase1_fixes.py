@@ -99,3 +99,28 @@ def test_fix1_classic_drops_trade_when_raw_lot_below_min_lot(monkeypatch):
     order, reason = eng.evaluate_order(sig, current_price=44.0, account=snap, open_positions={})
     assert order is None
     assert reason is not None and "LOT_BELOW_MIN_BY_RISK" in reason
+
+
+# ==============================================================================
+# FIX 2: Closed-bar signal cache expires after 1 scan cycle / order / close
+# ==============================================================================
+
+def test_fix2_closed_bar_signal_valid_only_for_one_cycle():
+    from live_trade import clear_signal_cache, consume_closed_bar_entry_signal
+
+    sig = _make_signal("USDJPY", action=SignalAction.BUY, channel=SignalChannel.CARVER_FC)
+    cache = {"USDJPY": sig}
+
+    # First scan cycle consumes the closed-bar signal
+    first = consume_closed_bar_entry_signal(cache, "USDJPY")
+    assert first is sig
+    assert "USDJPY" not in cache
+
+    # Subsequent intra-hour scan cycle must NOT reuse the stale cached signal
+    second = consume_closed_bar_entry_signal(cache, "USDJPY")
+    assert second is None
+
+    # Explicit clearing after order send / position close removes any pending signal
+    cache["USDJPY"] = sig
+    clear_signal_cache(cache, "USDJPY")
+    assert "USDJPY" not in cache

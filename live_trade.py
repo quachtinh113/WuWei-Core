@@ -128,6 +128,22 @@ def export_telemetry_state(
         pass
 
 
+def clear_signal_cache(last_signal_events: Dict[str, Any], symbol: str) -> None:
+    """Xoá tín hiệu nến đóng đã cache của symbol (sau khi gửi lệnh, đóng vị thế, hoặc hết chu kỳ quét)."""
+    last_signal_events.pop(symbol, None)
+
+
+def consume_closed_bar_entry_signal(
+    last_signal_events: Dict[str, Any],
+    symbol: str,
+) -> Optional[SignalEvent]:
+    """
+    Lấy và tiêu thụ tín hiệu nến đóng của symbol (chỉ có hiệu lực đúng 1 chu kỳ quét).
+    Đảm bảo tín hiệu không bị lặp lại ở các chu kỳ 30s tiếp theo trong cùng giờ H1.
+    """
+    return last_signal_events.pop(symbol, None)
+
+
 def main():
     args = parse_args()
     console = Console()
@@ -228,7 +244,8 @@ def main():
 
     last_closed_bar_times: Dict[str, datetime] = {}
     last_regime_events: Dict[str, Any] = {}
-    last_signal_events: Dict[str, Any] = {}
+    last_signal_events: Dict[str, Any] = {}      # Tín hiệu nến đóng 1-chu-kỳ (xoá sau khi tiêu thụ/gửi lệnh/đóng vị thế)
+    last_indicator_events: Dict[str, Any] = {}   # Trạng thái Donchian/ATR/Forecast gần nhất phục vụ Trailing & Bands
 
     # Warmup từng Symbol bằng 60 nến quá khứ (chỉ nạp các nến ĐÃ ĐÓNG hoàn chỉnh)
     for sym in active_symbols:
@@ -242,7 +259,7 @@ def main():
                     risk_engine.carver_vol_estimators[sym].update(b.close)
             last_closed_bar_times[sym] = completed_warmup[-1].timestamp
             last_regime_events[sym] = reg_ev
-            last_signal_events[sym] = sig_ev
+            last_indicator_events[sym] = sig_ev
             # Cung cấp dữ liệu giá nến đóng cửa cho Allocator
             for b in completed_warmup[-30:]:
                 allocator.update_prices({sym: b.close})
@@ -252,6 +269,7 @@ def main():
     # Theo dõi trạng thái dời Stop Loss theo từng vị thế mở
     peak_profit_prices: Dict[str, float] = {}
     be_locked_symbols: set = set()
+    prev_open_symbols: set = set()
 
     # Vòng lặp giám sát đa tài sản
     try:
@@ -281,6 +299,12 @@ def main():
 
             # Lấy danh sách vị thế mở thời gian thực từ MT5
             open_positions = connector.get_open_positions()
+            # Xoá cache tín hiệu nếu vị thế của symbol vừa đóng (chạm SL / đóng tay giữa 2 chu kỳ)
+            curr_open_symbols = {s for s, p in open_positions.items() if p.side != PositionSide.FLAT}
+            for closed_sym in (prev_open_symbols - curr_open_symbols):
+                clear_signal_cache(last_signal_events, closed_sym)
+                peak_profit_prices.pop(closed_sym, None)
+            prev_open_symbols = curr_open_symbols
             recent_closed_deals = connector.get_recent_closed_deals(hours=getattr(settings.risk, "anti_streak_lookback_hours", 24.0)) if is_live_mode else []
 
             # Stage 2: Tính toán trọng số danh mục động từ Carver Allocator
@@ -312,14 +336,17 @@ def main():
                     if sym in risk_engine.carver_vol_estimators:
                         risk_engine.carver_vol_estimators[sym].update(last_completed.close)
                     last_regime_events[sym] = reg_ev
+                    last_indicator_events[sym] = sig_ev
                     last_signal_events[sym] = sig_ev
                 else:
                     reg_ev = last_regime_events.get(sym)
-                    sig_ev = last_signal_events.get(sym)
+                    sig_ev = last_indicator_events.get(sym)
 
                 if not reg_ev or not sig_ev:
                     continue
 
+                # Tiêu thụ tín hiệu nến đóng (chỉ có hiệu lực đúng 1 chu kỳ quét)
+                fresh_sig_ev = consume_closed_bar_entry_signal(last_signal_events, sym)
                 regime_ev = reg_ev
 
                 spec = settings.symbols.get(sym)
@@ -342,11 +369,11 @@ def main():
                 elif pos_side == PositionSide.FLAT:
                     if check_entry_freeze(curr_bar.timestamp):
                         curr_reason = f"ENTRY_FREEZE: Pre-Weekend Risk Gate Active (Friday {curr_bar.timestamp.strftime('%H:%M')} >= 18:00 Server Time)"
-                    elif sig_ev.action in (SignalAction.BUY, SignalAction.SELL):
-                        # Tiếp nhận tín hiệu từ Khối Alpha Đa Tầng (CARVER_FC, PULLBACK_MID20, hoặc DC20_BREAKOUT nến đóng)
-                        curr_action = sig_ev.action
-                        curr_channel = getattr(sig_ev, "signal_channel", SignalChannel.NONE)
-                        curr_reason = sig_ev.reason
+                    elif fresh_sig_ev is not None and fresh_sig_ev.action in (SignalAction.BUY, SignalAction.SELL):
+                        # Tiếp nhận tín hiệu từ Khối Alpha Đa Tầng (CARVER_FC, PULLBACK_MID20, hoặc DC20_BREAKOUT nến đóng — chỉ hiệu lực 1 chu kỳ)
+                        curr_action = fresh_sig_ev.action
+                        curr_channel = getattr(fresh_sig_ev, "signal_channel", SignalChannel.NONE)
+                        curr_reason = fresh_sig_ev.reason
                     elif reg_ev.is_trading_allowed:
                         # Kiểm tra bổ sung Live Tick Breakout trên nến đang hình thành
                         if curr_bar.close > sig_ev.entry_donchian_high:
@@ -399,6 +426,7 @@ def main():
                         if is_live_mode and current_pos.ticket:
                             if connector.close_position(current_pos.ticket, comment="WuWei Reversal Exit"):
                                 notifier.send_position_closed(sym, current_pos.side.value, curr_bar.close, current_pos.unrealized_pnl, "Signal Reversal", current_pos.ticket)
+                        clear_signal_cache(last_signal_events, sym)
                         order_status_str = f"[bold red]CLOSED (Reversal)[/]"
 
                     # 1b. Dynamic Stagnation Exit & Pre-Weekend De-risking (Dead Capital Guard)
@@ -416,6 +444,7 @@ def main():
                         if is_live_mode and current_pos.ticket:
                             if connector.close_position(current_pos.ticket, comment=comment):
                                 notifier.send_position_closed(sym, current_pos.side.value, curr_bar.close, current_pos.unrealized_pnl, exit_reason, current_pos.ticket)
+                        clear_signal_cache(last_signal_events, sym)
                         order_status_str = f"[bold yellow]CLOSED ({exit_reason})[/]"
 
                     # 2. Cơ chế Trailing Stop Động Chống Ăn Non (Chandelier ATR Trailing)
@@ -640,7 +669,9 @@ def main():
                         if ticket:
                             console.print(f"     [bold green]✔ Live Order Executed on Exness! Ticket: #{ticket}[/]")
                             notifier.send_order_opened(sym, order_ev.side.value, order_ev.volume, c_price, order_ev.stop_loss, forecast_val, ticket)
+                        clear_signal_cache(last_signal_events, sym)
                     else:
+                        clear_signal_cache(last_signal_events, sym)
                         console.print(f"     [bold cyan]⚡ [DRY-RUN] Simulated execution (no broker order sent).[/]")
 
             if args.once:
