@@ -159,3 +159,42 @@ def test_fix3_provisional_positions_enforced_within_same_scan_cycle():
     usd_hit, _ = allocator.check_usd_cluster_cap("NZDUSD", "SELL", effective, max_usd_positions=2)
     assert sec_hit is True
     assert usd_hit is True
+
+
+# ==============================================================================
+# FIX 4: mt5_connector timedelta import & Anti-Streak Cooldown wiring
+# ==============================================================================
+
+def test_fix4_mt5_get_recent_closed_deals_and_anti_streak_cooldown(monkeypatch):
+    from types import SimpleNamespace
+    from datetime import timedelta
+    from live_connector import mt5_connector
+
+    now = datetime(2026, 12, 1, 14, 0, 0)
+    fake_deals = [
+        SimpleNamespace(symbol="EURGBPm", entry=0, time=(now - timedelta(hours=5)).timestamp(), profit=0.0, commission=0.0, swap=0.0),
+        SimpleNamespace(symbol="EURGBPm", entry=1, time=(now - timedelta(hours=4)).timestamp(), profit=-20.0, commission=0.0, swap=0.0),
+        SimpleNamespace(symbol="EURGBPm", entry=1, time=(now - timedelta(hours=2)).timestamp(), profit=-15.0, commission=0.0, swap=0.0),
+    ]
+
+    monkeypatch.setattr(mt5_connector.mt5, "history_deals_get", lambda f, t: fake_deals)
+    conn = mt5_connector.MT5Connector(login=0, password="", server="")
+    conn.is_connected = True
+
+    closed = conn.get_recent_closed_deals(hours=24.0)
+    assert len(closed) == 2  # Only entry == 1 deals returned (no NameError on timedelta)
+
+    # Wire into RiskEngine via AccountSnapshot.recent_closed_deals -> must activate 12h cooldown
+    spec = SymbolSpecification(
+        contract_size=100000.0, point_size=1e-5, pip_size=0.0001, tick_size=1e-5, tick_value=1.32,
+        min_lot=0.01, max_lot=50.0, lot_step=0.01,
+    )
+    eng = RiskEngine(RiskConfig(), {"EURGBP": spec}, carver_config=CarverConfigModel(enabled=False))
+    eng.reset(9000.0)
+    snap = eng.update_account_state(now, 9000.0, 9000.0, recent_closed_deals=closed)
+    assert len(snap.recent_closed_deals) == 2
+
+    sig = _make_signal("EURGBP", atr=0.001, channel=SignalChannel.DC20_BREAKOUT, ts=now)
+    order, _ = eng.evaluate_order(sig, current_price=0.84, account=snap, open_positions={})
+    assert order is None
+    assert "EURGBP" in eng.symbol_cooldowns

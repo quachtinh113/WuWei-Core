@@ -102,7 +102,8 @@ class RiskEngine:
         timestamp: datetime,
         current_equity: float,
         current_balance: float,
-        margin_used: float = 0.0
+        margin_used: float = 0.0,
+        recent_closed_deals: Optional[List[Any]] = None,
     ) -> AccountSnapshot:
         """
         Cập nhật trạng thái số dư tài khoản theo từng chu kỳ nến và kiểm tra Circuit Breaker / Daily Lock.
@@ -173,6 +174,7 @@ class RiskEngine:
             daily_pnl=daily_pnl,
             daily_lock_mode=self.daily_lock_mode,
             daily_freeze_mode=self.daily_freeze_mode,
+            recent_closed_deals=list(recent_closed_deals) if recent_closed_deals else [],
         )
 
     def check_anti_streak_cooldown(

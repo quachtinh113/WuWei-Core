@@ -313,26 +313,28 @@ def main():
             current_equity = acc_state["equity"]
             current_balance = acc_state["balance"]
 
+            # Lấy danh sách vị thế mở và lịch sử deals đóng thời gian thực từ MT5
+            open_positions = connector.get_open_positions()
+            recent_closed_deals = connector.get_recent_closed_deals(hours=getattr(settings.risk, "anti_streak_lookback_hours", 24.0))
+
             snapshot = risk_engine.update_account_state(
                 timestamp=datetime.now(),
                 current_equity=current_equity,
                 current_balance=current_balance,
                 margin_used=acc_state["margin"],
+                recent_closed_deals=recent_closed_deals,
             )
 
             # Cảnh báo khẩn cấp nếu Circuit Breaker kích hoạt
             if snapshot.circuit_breaker_active:
                 notifier.send_circuit_breaker_alert(snapshot.daily_drawdown_pct, settings.risk.max_daily_drawdown_pct)
 
-            # Lấy danh sách vị thế mở thời gian thực từ MT5
-            open_positions = connector.get_open_positions()
             # Xoá cache tín hiệu nếu vị thế của symbol vừa đóng (chạm SL / đóng tay giữa 2 chu kỳ)
             curr_open_symbols = {s for s, p in open_positions.items() if p.side != PositionSide.FLAT}
             for closed_sym in (prev_open_symbols - curr_open_symbols):
                 clear_signal_cache(last_signal_events, closed_sym)
                 peak_profit_prices.pop(closed_sym, None)
             prev_open_symbols = curr_open_symbols
-            recent_closed_deals = connector.get_recent_closed_deals(hours=getattr(settings.risk, "anti_streak_lookback_hours", 24.0)) if is_live_mode else []
 
             # Stage 2: Tính toán trọng số danh mục động từ Carver Allocator
             diversified_weights = allocator.compute_diversified_weights(active_symbols, open_positions)

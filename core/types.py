@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Any, List, Optional
 
 
 class RegimeState(str, Enum):
@@ -157,3 +157,4 @@ class AccountSnapshot:
     daily_pnl: float = 0.0
     daily_lock_mode: bool = False
     daily_freeze_mode: bool = False
+    recent_closed_deals: List[Any] = field(default_factory=list)
