@@ -434,6 +434,12 @@ class RiskEngine:
             cost_per_lot_at_risk = sl_distance * spec.contract_size * quote_fx
             if cost_per_lot_at_risk > 1e-6:
                 max_lots_by_risk = max_usd_risk / cost_per_lot_at_risk
+                if max_lots_by_risk < spec.min_lot:
+                    min_lot_risk = spec.min_lot * cost_per_lot_at_risk
+                    return None, (
+                        f"LOT_BELOW_MIN_BY_RISK: {symbol} min_lot ({spec.min_lot}L) risk "
+                        f"${min_lot_risk:.2f} > max_usd_risk ${max_usd_risk:.2f}"
+                    )
                 if clipped_lots > max_lots_by_risk:
                     # Tự động scale khối lượng xuống để tổng rủi ro cắt lỗ không vượt quá giới hạn bằng đô la Mỹ
                     step = spec.lot_step
@@ -441,9 +447,9 @@ class RiskEngine:
                     scaled_lots = round(scaled_lots, 4)
                     clipped_lots = min(clipped_lots, scaled_lots)
 
-            clipped_lots = float(np.clip(clipped_lots, spec.min_lot, spec.max_lot))
             if clipped_lots < spec.min_lot:
-                return None, None
+                return None, f"LOT_BELOW_MIN_BY_RISK: {symbol} sized lots {clipped_lots} < min_lot {spec.min_lot}"
+            clipped_lots = float(min(clipped_lots, spec.max_lot))
 
             order_side = OrderSide.BUY if resolved_lots > 0 else OrderSide.SELL
             sizing_reason = (
@@ -461,16 +467,21 @@ class RiskEngine:
                 return None, None
 
             raw_lots = risk_capital / cost_per_lot_at_risk
+            if raw_lots < spec.min_lot:
+                min_lot_risk = spec.min_lot * cost_per_lot_at_risk
+                return None, (
+                    f"LOT_BELOW_MIN_BY_RISK: {symbol} min_lot ({spec.min_lot}L) risk "
+                    f"${min_lot_risk:.2f} > risk_capital ${risk_capital:.2f}"
+                )
             step = spec.lot_step
             rounded_lots = math.floor(raw_lots / step) * step
             rounded_lots = round(rounded_lots, 4)
 
-            # Tích hợp hàm min() đảm bảo không bao giờ vượt trần max_lot cấu hình
-            clipped_lots = min(rounded_lots, spec.max_lot)
-            clipped_lots = float(np.clip(clipped_lots, spec.min_lot, spec.max_lot))
+            if rounded_lots < spec.min_lot:
+                return None, f"LOT_BELOW_MIN_BY_RISK: {symbol} rounded lots {rounded_lots} < min_lot {spec.min_lot}"
 
-            if clipped_lots < spec.min_lot:
-                return None, None
+            # Tích hợp hàm min() đảm bảo không bao giờ vượt trần max_lot cấu hình
+            clipped_lots = float(min(rounded_lots, spec.max_lot))
 
             order_side = OrderSide.BUY if signal.action == SignalAction.BUY else OrderSide.SELL
             sizing_reason = f"Volatility Sized: {clipped_lots} lots | ATR={atr_n:.3f} (Risk 1.0%)"
