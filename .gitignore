@@ -12,3 +12,5 @@ pysystemtrade_repo/
 !.env.example
 .vscode/
 .idea/
+analysis/data/
+*.lock

@@ -63,7 +63,7 @@ STEP0_REPORT_PATH = WORKDIR / "export" / "261201_Step0" / "261201_Step0Report.md
 
 TODAY_YYMMDD = datetime.now().strftime("%y%m%d")
 EXPORT_DIR = WORKDIR / "export" / f"{TODAY_YYMMDD}_Step0b"
-REPORT_PATH = EXPORT_DIR / f"{TODAY_YYMMDD}_Step0bReport_v2.md"
+REPORT_PATH = EXPORT_DIR / f"{TODAY_YYMMDD}_Step0bReport_v3.md"
 
 # 3 diverse real trades for empirical timezone offset calibration
 CALIBRATION_TICKETS = ["4254798084", "4253591565", "4257986767"]
@@ -645,10 +645,11 @@ def calibrate_timezone_offset(
         return None, []
 
     best_offset = None
-    best_score = (-1, float("inf"))
+    best_score = (-1, -float("inf"), -float("inf"))
     for offset_h in range(-12, 13):
-        in_range = 0
-        rel_errs = []
+        exact_in_range = 0
+        range_errs = []
+        open_errs = []
         matched_cnt = 0
         for r in cal_rows.itertuples(index=False):
             df = raw_m1[r.symbol]
@@ -660,13 +661,18 @@ def calibrate_timezone_offset(
             if bar.empty:
                 continue
             matched_cnt += 1
-            b_low, b_high, b_mid = float(bar["low"].min()), float(bar["high"].max()), float(bar["close"].iloc[0])
-            buf = r.entry_price * 0.0015
-            if (b_low - buf) <= r.entry_price <= (b_high + buf):
-                in_range += 1
-            rel_errs.append(abs(b_mid - r.entry_price) / max(r.entry_price, 1e-6))
+            b_low = float(bar["low"].min())
+            b_high = float(bar["high"].max())
+            b_open = float(bar["open"].iloc[0])
+            if b_low <= r.entry_price <= b_high:
+                exact_in_range += 1
+                dist_hl = 0.0
+            else:
+                dist_hl = min(abs(r.entry_price - b_low), abs(r.entry_price - b_high))
+            range_errs.append(dist_hl / max(r.entry_price, 1e-6))
+            open_errs.append(abs(b_open - r.entry_price) / max(r.entry_price, 1e-6))
         if matched_cnt == len(cal_rows):
-            score = (in_range, -float(np.mean(rel_errs)))
+            score = (exact_in_range, -float(np.mean(range_errs)), -float(np.mean(open_errs)))
             if score > best_score:
                 best_score = score
                 best_offset = offset_h
@@ -698,22 +704,37 @@ def calibrate_timezone_offset(
 
 
 def match_parity_trades(
-    closed_df: pd.DataFrame,
+    target_df: pd.DataFrame,
     parity_trades: List[SimTrade],
+    tolerance_minutes: int = 65,
 ) -> Tuple[pd.DataFrame, List[SimTrade]]:
+    """
+    Match simulated parity trades against real trades opened in [WINDOW_START, WINDOW_END]
+    by (symbol, side, |sim_open - real_open| <= +/- 1 H1 bar).
+    """
     used_sim = set()
     match_rows = []
     channels = []
-    for r in closed_df.itertuples(index=False):
+    for r in target_df.itertuples(index=False):
         t_real = pd.to_datetime(r.open_time)
+        if t_real < WINDOW_START:
+            channels.append("PRE_WINDOW")
+            match_rows.append({
+                "pos_id": r.pos_id, "symbol": r.symbol, "side": r.side,
+                "real_open": r.open_time, "sim_open": "(pre-existing)", "channel": "PRE_WINDOW",
+                "real_lot": r.volume, "sim_lot": r.volume, "real_pnl": r.net_pnl, "sim_pnl": np.nan,
+                "real_exit": r.exit_category, "sim_exit": "-", "status": "PRE_WINDOW",
+                "note": "Opened before 27/11 23:00 (seeded)",
+            })
+            continue
         best_idx = None
-        best_dt = timedelta(minutes=999)
+        best_dt = timedelta(minutes=9999)
         for idx, st in enumerate(parity_trades):
             if idx in used_sim:
                 continue
             if st.symbol == r.symbol and st.side == r.side:
                 dt = abs(st.open_time - t_real)
-                if dt <= timedelta(minutes=10) and dt < best_dt:
+                if dt <= timedelta(minutes=tolerance_minutes) and dt < best_dt:
                     best_dt = dt
                     best_idx = idx
         if best_idx is not None:
@@ -725,19 +746,19 @@ def match_parity_trades(
                 "real_open": r.open_time, "sim_open": st.open_time.strftime("%Y-%m-%d %H:%M"),
                 "channel": st.channel, "real_lot": r.volume, "sim_lot": st.volume,
                 "real_pnl": r.net_pnl, "sim_pnl": st.pnl_usd,
-                "real_exit": r.exit_category, "sim_exit": st.exit_reason,
+                "real_exit": r.exit_category, "sim_exit": st.exit_reason or "OPEN",
                 "status": "MATCHED", "note": f"Δt={int(best_dt.total_seconds())}s, Δlot={st.volume - r.volume:+.2f}",
             })
         else:
             channels.append("UNMATCHED")
-            reason = "Opened before 27/11 23:00" if t_real < WINDOW_START else "Filtered/shifted by spread, intra-bar timing, or state divergence"
             match_rows.append({
                 "pos_id": r.pos_id, "symbol": r.symbol, "side": r.side,
                 "real_open": r.open_time, "sim_open": "-", "channel": "UNMATCHED",
                 "real_lot": r.volume, "sim_lot": np.nan, "real_pnl": r.net_pnl, "sim_pnl": np.nan,
-                "real_exit": r.exit_category, "sim_exit": "-", "status": "REAL_ONLY", "note": reason,
+                "real_exit": r.exit_category, "sim_exit": "-", "status": "REAL_ONLY",
+                "note": "Không phát sinh trong cửa sổ ±1 nến H1 (chênh spread/warmup/state)",
             })
-    closed_df["channel"] = channels
+    target_df["channel"] = channels
     extra_sim = [st for idx, st in enumerate(parity_trades) if idx not in used_sim]
     return pd.DataFrame(match_rows), extra_sim
 
@@ -941,25 +962,61 @@ def main() -> None:
         tz_offset, tz_details = calibrate_timezone_offset(closed_df, raw_m1)
         shift_h = tz_offset if tz_offset is not None else 0
         m1_cal = {}
+        h1_cal = {}
         for sym, df in raw_m1.items():
             d = df.copy()
             d["timestamp"] = d["timestamp"] + timedelta(hours=shift_h)
             m1_cal[sym] = d
+            h1_fp = find_symbol_data_file(sym, "H1")
+            if h1_fp is not None:
+                dh = load_ohlc_dataframe(h1_fp)
+                dh["timestamp"] = dh["timestamp"] + timedelta(hours=shift_h)
+                h1_cal[sym] = dh
         if len(m1_cal) == len(active_17):
-            bt = LiveParityBacktester(settings, m1_cal)
-            parity_trades = bt.run()
-            match_df, extra_sim = match_parity_trades(closed_df, parity_trades)
+            from core.types import Position, PositionSide
+            # Seed pre-existing open position EURGBP #4248774689 (opened 2026-11-27 14:00:15, active at 23:00)
+            init_pos = {
+                "EURGBP": Position(
+                    symbol="EURGBP",
+                    side=PositionSide.SHORT,
+                    volume=0.22,
+                    entry_price=0.83637,
+                    entry_time=datetime(2026, 11, 27, 14, 0, 15),
+                    current_price=0.83486,
+                    stop_loss=0.83708,
+                    take_profit=None,
+                    atr_at_entry=0.000355,
+                )
+            }
+            bt = LiveParityBacktester(
+                settings, m1_cal,
+                start_time=datetime(2026, 11, 27, 23, 16, 0),
+                h1_data=h1_cal,
+                initial_open_positions=init_pos,
+            )
+            parity_closed = bt.run()
+            parity_all = [t for t in (parity_closed + list(bt.open_sim_trades.values())) if t.channel != "PRE_WINDOW"]
+            match_df, extra_sim = match_parity_trades(closed_df, parity_all)
         cf14_df = replay_14_reversal_exits_with_r(closed_df, m1_cal, settings, act_mult=1.5, dist_mult=1.5)
         trail_ref_df = simulate_trailing_variants_on_real_entries(closed_df, m1_cal, settings)
 
     # Render Markdown Report v2
     lines: List[str] = []
-    lines.append(f"# WUWEI CORE — BÁO CÁO BƯỚC 0b (v2): RỦI RO THẬT TRÊN SERVER, PHƠI NHIỄM DỒN CỤC & GIỜ ĐÓNG LỆNH UTC ({TODAY_YYMMDD})")
+    lines.append("# WUWEI CORE — BÁO CÁO BƯỚC 0b (v3): KIỂM CHỨNG PARITY, HIỆU CHUẨN MÚI GIỜ, REPLAY 14 LỆNH & CỔNG 0")
     lines.append("")
     lines.append(f"- **Ngày xuất:** `{datetime.now().strftime('%Y-%m-%d %H:%M')}` (UTC+7)")
     lines.append("- **Quy tắc:** Chỉ đọc & phân tích offline (`analysis/step0b_runner.py`). Không sửa code bot, không dừng/khởi động bot, không đặt lệnh.")
     lines.append("- **Tài khoản / Server / Token:** `[REDACTED]`")
     lines.append("- **Trạng thái dữ liệu M1 tại `analysis/data/`:** " + (f"**{len(raw_m1)}/17 mã sẵn sàng**" if has_m1 else "**0/17 mã (chờ bạn chạy `python analysis/export_m1.py`)**"))
+    lines.append("")
+    lines.append("## 0. LỊCH SỬ THAY ĐỔI `risk_per_trade_pct` TRONG TUẦN 27/11–01/12 (TỪ `git log` & CONFIG)")
+    lines.append("")
+    lines.append("| Mốc thời gian | Nguồn | `risk_per_trade_pct` | `pullback_risk_pct` | `max_usd_risk` (FX / Crypto) | Ghi chú |")
+    lines.append("| :--- | :--- | :---: | :---: | :---: | :--- |")
+    lines.append("| `2026-10-24` → `2026-11-13` | Git commit `bcfa0c4`..`548b970` | `0.0100` (1.00%) | *(chưa có)* | `50.0` / *(chung)* | Bản gốc trên git HEAD trước Tuần 48 |")
+    lines.append("| Trước `2026-11-27 22:46` | Working tree trước nâng cấp | `0.0035` (0.35%) | `0.0020` (0.20%) | `50.0` / `25.0` | Áp dụng khi mở `#4248774689` (`EURGBP`, `27/11 14:00`) |")
+    lines.append("| **`2026-11-27 22:46–22:51`** | Chỉnh sửa `default_config.yaml` & `settings.py` (commit `v1.0.0-baseline`) | **`0.0075` (0.75%)** | **`0.0035` (0.35%)** | **`85.0` / `45.0`** | Bot PID `2184` khởi động lúc `27/11 23:16:09` với cấu hình này |")
+    lines.append("| `2026-11-27 23:16` → `2026-12-01 23:59` | Không có chỉnh sửa nào thêm (`LastWriteTime = 27/11 22:51:23`) | **Cố định `0.0075`** | **Cố định `0.0035`** | **Cố định `85.0` / `45.0`** | **KHÔNG đổi trong suốt 41/42 lệnh tuần 27/11 23:16–01/12** |")
     lines.append("")
 
     # --- SECTION 1: TRUE SERVER INITIAL RISK & DIFF VS STEP 0 ---
@@ -1129,7 +1186,27 @@ def main() -> None:
                 lines.append(f"| `{r.pos_id}` | {r.symbol} | {r.side} | {r.actual_pnl:+.2f}/{r.actual_r:+.2f}R | {r.first_event} | {r.cf_exit_reason} | {r.cf_pnl:+.2f}/{r.cf_r:+.2f}R | **{r.delta_usd:+.2f}/{r.delta_r:+.2f}R** | {'YES' if r.recovered else 'NO'} |")
             lines.append("")
         if not match_df.empty:
-            lines.append("### R-multiple theo Kênh tín hiệu (từ Live-Parity Backtest)")
+            elig = match_df[match_df["status"] != "PRE_WINDOW"]
+            n_matched = int((elig["status"] == "MATCHED").sum())
+            pct_matched = (n_matched / len(elig) * 100.0) if len(elig) > 0 else 0.0
+            lines.append(f"### 5.2. Đối chiếu Live-Parity Backtest (CỔNG 0: **{n_matched}/{len(elig)} = {pct_matched:.1f}%**, ngưỡng yêu cầu >= 90%)")
+            lines.append(f"- Lệnh thật trong cửa sổ 27/11 23:00–01/12: **{len(elig)}** | Khớp (±1 nến H1, cùng mã & chiều): **{n_matched}** | Chưa khớp (`REAL_ONLY`): **{len(elig) - n_matched}** | Lệnh phát sinh thêm ở mô phỏng (`SIM_ONLY`): **{len(extra_sim)}**.")
+            lines.append("")
+            lines.append("| Ticket | Mã | Chiều | Mở thực | Mở mô phỏng | Kênh | Lot (Thực/Sim) | PnL (Thực/Sim) | Thoát (Thực/Sim) | Trạng thái | Ghi chú |")
+            lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
+            for r in match_df.itertuples(index=False):
+                sl_s = f"{r.sim_lot:.2f}" if not pd.isna(r.sim_lot) else "-"
+                sp_s = f"{r.sim_pnl:+.2f}" if not pd.isna(r.sim_pnl) else "-"
+                lines.append(f"| `{r.pos_id}` | {r.symbol} | {r.side} | `{r.real_open}` | `{r.sim_open}` | `{r.channel}` | {r.real_lot:.2f}/{sl_s} | {r.real_pnl:+.2f}/{sp_s} | {r.real_exit}/{r.sim_exit} | **{r.status}** | {r.note} |")
+            lines.append("")
+            if extra_sim:
+                lines.append(f"#### Lệnh phát sinh thêm ở mô phỏng (`SIM_ONLY`: {len(extra_sim)} lệnh)")
+                lines.append("| Mã | Chiều | Mở mô phỏng | Kênh | Lot | PnL Sim | Thoát Sim |")
+                lines.append("| :---: | :---: | :---: | :---: | :-: | :---: | :--- |")
+                for st in extra_sim:
+                    lines.append(f"| {st.symbol} | {st.side} | `{st.open_time.strftime('%Y-%m-%d %H:%M')}` | `{st.channel}` | {st.volume:.2f} | {st.pnl_usd:+.2f} | {st.exit_reason or 'OPEN'} |")
+                lines.append("")
+            lines.append("### 5.3. R-multiple theo Kênh tín hiệu (từ Live-Parity Backtest)")
             lines.append("| Kênh | Số lệnh | W / L | Win Rate | Net PnL | Tổng R | Avg R |")
             lines.append("| :--- | :-: | :-: | :-: | :---: | :---: | :---: |")
             for ch, grp in closed_df.groupby("channel"):

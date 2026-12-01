@@ -139,6 +139,7 @@ def load_ohlc_dataframe(path: Path) -> pd.DataFrame:
 
     df["timestamp"] = ts.dt.tz_localize(None) if getattr(ts.dt, "tz", None) is not None else ts
     vol_col = "tickvol" if "tickvol" in df.columns else ("tick_volume" if "tick_volume" in df.columns else ("volume" if "volume" in df.columns else None))
+    spr_col = "spread" if "spread" in df.columns else None
     out = pd.DataFrame({
         "timestamp": df["timestamp"],
         "open": df["open"].astype(float),
@@ -146,6 +147,7 @@ def load_ohlc_dataframe(path: Path) -> pd.DataFrame:
         "low": df["low"].astype(float),
         "close": df["close"].astype(float),
         "volume": df[vol_col].astype(float) if vol_col else 0.0,
+        "spread": df[spr_col].astype(float) if spr_col else 0.0,
     }).dropna().sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
     return out
 
@@ -292,9 +294,12 @@ class LiveParityBacktester:
         start_time: datetime = WINDOW_START,
         end_time: datetime = WINDOW_END,
         disable_reversal_exit_override: bool = False,
+        h1_data: Optional[Dict[str, pd.DataFrame]] = None,
+        initial_open_positions: Optional[Dict[str, Position]] = None,
     ):
         self.settings = settings
         self.m1_data = m1_data
+        self.h1_data = h1_data or {}
         self.start_time = start_time
         self.end_time = end_time
         self.disable_reversal_exit_override = disable_reversal_exit_override
@@ -314,25 +319,97 @@ class LiveParityBacktester:
         self.signal_engines: Dict[str, SignalEngine] = {
             s: SignalEngine(settings.signal, fdm=fdm, forecast_cap=fcap) for s in self.active_symbols
         }
+        # Never pollute live logs/shadow_signals.jsonl during offline backtests
+        for se in self.signal_engines.values():
+            se.log_shadow_signal = lambda *a, **kw: None  # type: ignore[method-assign]
+
+        # Clone symbol specs so dynamic live cross-rate tick_value updates never mutate caller settings
+        self.sim_symbols: Dict[str, SymbolSpecification] = {
+            k: v.model_copy(deep=True) for k, v in settings.symbols.items()
+        }
         self.risk_engine = OfflineParityRiskEngine(
-            settings.risk, settings.symbols, carver_config=settings.carver
+            settings.risk, self.sim_symbols, carver_config=settings.carver
         )
         self.risk_engine.reset(initial_balance)
         self.allocator = PortfolioAllocator(
             self.active_symbols, correlation_lookback=40, max_correlation_threshold=0.75
         )
+        self._spread_history: Dict[str, List[float]] = {s: [] for s in self.active_symbols}
 
         self.balance = initial_balance
         self.open_positions: Dict[str, Position] = {}
         self.open_sim_trades: Dict[str, SimTrade] = {}
+        if initial_open_positions:
+            for sym, pos in initial_open_positions.items():
+                self.open_positions[sym] = pos
+                spec = settings.symbols[sym]
+                qfx = compute_quote_fx_from_spec(sym, spec, pos.entry_price)
+                self.open_sim_trades[sym] = SimTrade(
+                    symbol=sym,
+                    side="BUY" if pos.side == PositionSide.LONG else "SELL",
+                    volume=pos.volume,
+                    channel="PRE_WINDOW",
+                    open_time=pos.entry_time,
+                    entry_price=pos.entry_price,
+                    initial_sl=pos.stop_loss,
+                    current_sl=pos.stop_loss,
+                    atr_at_entry=pos.atr_at_entry,
+                    equity_at_entry=initial_balance,
+                    quote_fx=qfx,
+                    initial_risk_usd=round(abs(pos.entry_price - pos.stop_loss) * spec.contract_size * pos.volume * qfx, 2),
+                    max_usd_risk=50.0,
+                )
         self.closed_trades: List[SimTrade] = []
 
         self.last_closed_bar_times: Dict[str, datetime] = {}
         self.last_regime_events: Dict[str, RegimeEvent] = {}
         self.last_signal_events: Dict[str, SignalEvent] = {}
 
+    def _sync_dynamic_tick_values(self, latest_prices: Dict[str, float]) -> None:
+        """Mirror MT5 live trade_tick_value for JPY and GBP quote pairs."""
+        usdjpy = latest_prices.get("USDJPY")
+        gbpusd = latest_prices.get("GBPUSD")
+        for sym, spec in self.sim_symbols.items():
+            su = sym.upper()
+            if su.endswith("JPY") and usdjpy and usdjpy > 0:
+                spec.tick_value = (spec.tick_size * spec.contract_size) / usdjpy
+            elif su.endswith("GBP") and gbpusd and gbpusd > 0:
+                spec.tick_value = (spec.tick_size * spec.contract_size) * gbpusd
+
+    def _check_spread_gate(self, sym: str, current_spread_points: float, atr: float) -> bool:
+        """Exact mirror of mt5_connector.py:244-284."""
+        spec = self.sim_symbols[sym]
+        point = spec.tick_size if spec.tick_size > 0 else 0.0001
+        hist = self._spread_history[sym]
+        hist.append(current_spread_points)
+        if len(hist) > 100:
+            del hist[:-100]
+        clean_sym = sym.upper()
+        if "XAU" in clean_sym:
+            baseline_median = 200.0
+        elif "XAG" in clean_sym:
+            baseline_median = 30.0
+        elif "BTC" in clean_sym:
+            baseline_median = 2500.0
+        elif "ETH" in clean_sym:
+            baseline_median = 250.0
+        elif any(idx in clean_sym for idx in ("US500", "SPX", "USTEC", "NAS", "JP225", "DE30")):
+            baseline_median = 80.0
+        elif any(e in clean_sym for e in ("USOIL", "UKOIL", "OIL")):
+            baseline_median = 40.0
+        else:
+            baseline_median = 15.0
+        median_spread = float(np.median(hist)) if len(hist) >= 5 else baseline_median
+        max_from_median = 2.5 * median_spread
+        if atr and atr > 0:
+            max_allowed = min(max_from_median, 0.20 * (atr / point))
+        else:
+            max_allowed = max_from_median
+        max_allowed = max(max_allowed, baseline_median * 1.5)
+        return current_spread_points <= max_allowed
+
     def _calc_pnl_usd(self, sym: str, side: PositionSide, entry: float, exit_p: float, vol: float) -> float:
-        spec = self.settings.symbols[sym]
+        spec = self.sim_symbols[sym]
         qfx = compute_quote_fx_from_spec(sym, spec, exit_p)
         diff = (exit_p - entry) if side == PositionSide.LONG else (entry - exit_p)
         return diff * vol * spec.contract_size * qfx
@@ -348,14 +425,14 @@ class LiveParityBacktester:
         return eq
 
     def run(self) -> List[SimTrade]:
-        # 1. Build H1 bars & warm up 60 closed H1 bars prior to start_time
+        # 1. Build H1 bars & warm up 59 closed H1 bars prior to start_time (matches live_trade.py:235-237)
         h1_map: Dict[str, pd.DataFrame] = {}
         for sym in self.active_symbols:
-            h1 = resample_m1_to_h1(self.m1_data[sym])
+            h1 = self.h1_data[sym] if (sym in self.h1_data and not self.h1_data[sym].empty) else resample_m1_to_h1(self.m1_data[sym])
             h1_map[sym] = h1
-            warmup_df = h1[h1["timestamp"] < self.start_time].tail(60)
+            warmup_df = h1[h1["timestamp"] <= self.start_time].tail(60)
             if len(warmup_df) >= 2:
-                completed = warmup_df.iloc[:-1]
+                completed = warmup_df.iloc[:-1] if warmup_df.iloc[-1]["timestamp"].to_pydatetime() >= self.start_time else warmup_df.tail(59)
                 reg_ev = None
                 sig_ev = None
                 for _, row in completed.iterrows():
@@ -380,26 +457,32 @@ class LiveParityBacktester:
                     self.allocator.update_prices({sym: float(row["close"])})
 
         # 2. Build unified M1 timeline within [start_time, end_time]
-        m1_indexed: Dict[str, Dict[datetime, Tuple[float, float, float, float, float]]] = {}
+        m1_indexed: Dict[str, Dict[datetime, Tuple[float, float, float, float, float, float]]] = {}
         all_ts_set = set()
         for sym in self.active_symbols:
             sub = self.m1_data[sym]
             sub = sub[(sub["timestamp"] >= self.start_time) & (sub["timestamp"] <= self.end_time)]
+            has_spr = "spread" in sub.columns
             dmap = {}
             for row in sub.itertuples(index=False):
                 t = row.timestamp.to_pydatetime()
-                dmap[t] = (float(row.open), float(row.high), float(row.low), float(row.close), float(row.volume))
+                spr = float(row.spread) if has_spr else 0.0
+                dmap[t] = (float(row.open), float(row.high), float(row.low), float(row.close), float(row.volume), spr)
                 all_ts_set.add(t)
             m1_indexed[sym] = dmap
 
-        # Pre-index closed H1 bars by bar-close timestamp (bar_open + 1h)
-        h1_by_close: Dict[str, Dict[datetime, BarEvent]] = {}
+        # Pre-index H1 bars sorted by bar open timestamp so we can fetch the exact
+        # most-recent closed H1 bar strictly before curr_bar.timestamp (matching
+        # live_trade.py:301 `latest_bars[-2]` even across weekend/daily market gaps).
+        h1_times: Dict[str, List[datetime]] = {}
+        h1_bars: Dict[str, List[BarEvent]] = {}
         for sym in self.active_symbols:
-            cmap = {}
+            t_list: List[datetime] = []
+            b_list: List[BarEvent] = []
             for row in h1_map[sym].itertuples(index=False):
                 t_open = row.timestamp.to_pydatetime()
-                t_close = t_open + timedelta(hours=1)
-                cmap[t_close] = BarEvent(
+                t_list.append(t_open)
+                b_list.append(BarEvent(
                     symbol=sym,
                     timestamp=t_open,
                     open=float(row.open),
@@ -407,21 +490,26 @@ class LiveParityBacktester:
                     low=float(row.low),
                     close=float(row.close),
                     volume=float(row.volume),
-                )
-            h1_by_close[sym] = cmap
+                ))
+            h1_times[sym] = t_list
+            h1_bars[sym] = b_list
 
         timeline = sorted(all_ts_set)
         forming_bar: Dict[str, BarEvent] = {}
         latest_prices: Dict[str, float] = {}
+        latest_spreads: Dict[str, float] = {}
 
         for ts in timeline:
-            # 2a. Update forming H1 bar and check broker-side S/L hits FIRST (on M1 High/Low)
+            # 2a. Update forming H1 bar and check broker-side S/L hits FIRST (on M1 Bid/Ask High/Low)
             for sym in self.active_symbols:
                 tick = m1_indexed[sym].get(ts)
                 if tick is None:
                     continue
-                o, h, l, c, v = tick
+                o, h, l, c, v, spr = tick
                 latest_prices[sym] = c
+                latest_spreads[sym] = spr
+                spec = self.sim_symbols[sym]
+                spr_px = spr * (spec.tick_size if spec.tick_size > 0 else 0.0)
                 hour_open = ts.replace(minute=0, second=0, microsecond=0)
                 fb = forming_bar.get(sym)
                 if fb is None or fb.timestamp != hour_open:
@@ -432,13 +520,13 @@ class LiveParityBacktester:
                     fb.close = c
                     fb.volume += v
 
-                # Broker-side Stop Loss execution on M1 bar
+                # Broker-side Stop Loss execution on M1 bar (LONG closes on BID=low; SHORT closes on ASK=high+spread)
                 pos = self.open_positions.get(sym)
                 if pos and pos.side != PositionSide.FLAT:
                     hit_sl = False
                     if pos.side == PositionSide.LONG and l <= pos.stop_loss:
                         hit_sl = True
-                    elif pos.side == PositionSide.SHORT and h >= pos.stop_loss:
+                    elif pos.side == PositionSide.SHORT and (h + spr_px) >= pos.stop_loss:
                         hit_sl = True
                     if hit_sl:
                         exit_px = pos.stop_loss
@@ -451,6 +539,9 @@ class LiveParityBacktester:
                         st.exit_reason = "TRAILING_SL" if st.sl_moves > 0 else "HARD_SL"
                         self.closed_trades.append(st)
                         del self.open_positions[sym]
+
+            # Sync dynamic cross-rate tick_value (JPY / GBP pairs) before account & order sizing
+            self._sync_dynamic_tick_values(latest_prices)
 
             # 2b. Account state snapshot (exact live_trade.py:271-276)
             current_equity = self._compute_equity(latest_prices)
@@ -475,9 +566,10 @@ class LiveParityBacktester:
                 current_pos = open_pos_snapshot.get(sym)
                 pos_side = current_pos.side if current_pos else PositionSide.FLAT
 
-                # Closed H1 bar check (live_trade.py:308-318)
+                # Closed H1 bar check (live_trade.py:301-318: latest_bars[-2] strictly before curr_bar.timestamp)
                 hour_open = curr_bar.timestamp
-                just_closed = h1_by_close[sym].get(hour_open)
+                idx_prev = bisect.bisect_left(h1_times[sym], hour_open) - 1
+                just_closed = h1_bars[sym][idx_prev] if idx_prev >= 0 else None
                 if just_closed and (sym not in self.last_closed_bar_times or just_closed.timestamp > self.last_closed_bar_times[sym]):
                     self.last_closed_bar_times[sym] = just_closed.timestamp
                     reg_ev = self.regime_engines[sym].update(just_closed)
@@ -630,12 +722,19 @@ class LiveParityBacktester:
             for sym, order_ev, c_price, fc, atr_v, ch_str in triggered_orders:
                 if sym in self.open_positions:
                     continue
+                spr_pts = latest_spreads.get(sym, 0.0)
+                if spr_pts > 0 and not self._check_spread_gate(sym, spr_pts, atr_v):
+                    continue
+                spec = self.sim_symbols[sym]
+                spr_px = spr_pts * (spec.tick_size if spec.tick_size > 0 else 0.0)
                 side = PositionSide.LONG if order_ev.side.value == "BUY" else PositionSide.SHORT
+                # MT5 market order fills BUY at ASK (bid + spread) and SELL at BID
+                fill_price = (c_price + spr_px) if side == PositionSide.LONG else c_price
                 pos = Position(
                     symbol=sym,
                     side=side,
                     volume=order_ev.volume,
-                    entry_price=c_price,
+                    entry_price=fill_price,
                     entry_time=ts,
                     current_price=c_price,
                     stop_loss=order_ev.stop_loss,
@@ -643,9 +742,8 @@ class LiveParityBacktester:
                     atr_at_entry=atr_v,
                 )
                 self.open_positions[sym] = pos
-                spec = self.settings.symbols[sym]
-                qfx = compute_quote_fx_from_spec(sym, spec, c_price)
-                init_risk = abs(c_price - order_ev.stop_loss) * spec.contract_size * order_ev.volume * qfx
+                qfx = compute_quote_fx_from_spec(sym, spec, fill_price)
+                init_risk = abs(fill_price - order_ev.stop_loss) * spec.contract_size * order_ev.volume * qfx
                 is_crypto = "BTC" in sym.upper() or "ETH" in sym.upper()
                 cap = self.settings.risk.crypto_max_usd_risk if is_crypto else self.settings.risk.max_usd_risk_per_trade
                 rpct = self.settings.risk.pullback_risk_pct if ch_str == "PULLBACK_MID20" else self.settings.risk.risk_per_trade_pct
@@ -656,7 +754,7 @@ class LiveParityBacktester:
                     volume=order_ev.volume,
                     channel=ch_str,
                     open_time=ts,
-                    entry_price=c_price,
+                    entry_price=fill_price,
                     initial_sl=order_ev.stop_loss,
                     current_sl=order_ev.stop_loss,
                     atr_at_entry=atr_v,
