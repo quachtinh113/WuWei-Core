@@ -57,6 +57,10 @@ class SignalConfig(BaseModel):
     entry_channel_period: int = Field(20, ge=5, le=200, description="Donchian Breakout Entry period")
     exit_channel_period: int = Field(10, ge=3, le=100, description="Donchian Exit period")
     enable_reversal_exit: bool = Field(False, description="Kích hoạt cơ chế thoát lệnh khi giá đảo chiều kênh Donchian Exit (Mặc định False để bảo toàn Trailing Stop)")
+    reversal_exit_mode: Literal["intrabar", "closed_bar", "off"] = Field(
+        "intrabar",
+        description="Chế độ thoát đảo chiều DC10 trên live: intrabar (mặc định hiện tại) | closed_bar | off",
+    )
     # Multi-path Alpha Engine Toggles & Parameters
     enable_carver_fc: bool = Field(True, description="Kích hoạt kênh tín hiệu Carver Multi-Horizon Forecast")
     carver_fc_threshold: float = Field(8.0, ge=4.0, le=20.0, description="Ngưỡng tuyệt đối Forecast kích hoạt tín hiệu (|FC| >= threshold)")

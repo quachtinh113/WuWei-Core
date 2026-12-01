@@ -171,6 +171,38 @@ def register_provisional_position(
     return pos
 
 
+def evaluate_live_reversal_exit(
+    mode: str,
+    current_pos: Position,
+    curr_bar_close: float,
+    fresh_sig_ev: Optional[SignalEvent],
+    exit_donchian_high: float,
+    exit_donchian_low: float,
+) -> tuple[SignalAction, SignalChannel, str]:
+    """
+    Đánh giá thoát đảo chiều DC10 theo cấu hình reversal_exit_mode:
+      - 'off': không bao giờ thoát bằng DC10
+      - 'intrabar': kiểm tra curr_bar.close < exit_low / > exit_high mỗi chu kỳ quét
+      - 'closed_bar': chỉ thoát khi nến H1 vừa đóng xác nhận phá vỡ DC10
+    """
+    norm_mode = (mode or "intrabar").lower()
+    if norm_mode == "off":
+        return SignalAction.NONE, SignalChannel.NONE, "DC10 reversal exit off"
+    if norm_mode == "closed_bar":
+        if fresh_sig_ev is not None:
+            if current_pos.side == PositionSide.LONG and fresh_sig_ev.action == SignalAction.CLOSE_BUY:
+                return SignalAction.CLOSE_BUY, SignalChannel.DC20_BREAKOUT, fresh_sig_ev.reason or "Closed-bar Exit Long DC10"
+            if current_pos.side == PositionSide.SHORT and fresh_sig_ev.action == SignalAction.CLOSE_SELL:
+                return SignalAction.CLOSE_SELL, SignalChannel.DC20_BREAKOUT, fresh_sig_ev.reason or "Closed-bar Exit Short DC10"
+        return SignalAction.NONE, SignalChannel.NONE, "Waiting for closed-bar DC10 confirmation"
+    # Default: intrabar (hành vi live hiện tại)
+    if current_pos.side == PositionSide.LONG and curr_bar_close < exit_donchian_low:
+        return SignalAction.CLOSE_BUY, SignalChannel.DC20_BREAKOUT, f"Exit Long: Close ({curr_bar_close:.2f}) < Exit Low ({exit_donchian_low:.2f})"
+    if current_pos.side == PositionSide.SHORT and curr_bar_close > exit_donchian_high:
+        return SignalAction.CLOSE_SELL, SignalChannel.DC20_BREAKOUT, f"Exit Short: Close ({curr_bar_close:.2f}) > Exit High ({exit_donchian_high:.2f})"
+    return SignalAction.NONE, SignalChannel.NONE, "Price within Donchian 10 exit bands"
+
+
 def main():
     args = parse_args()
     console = Console()
@@ -389,14 +421,15 @@ def main():
                 curr_channel = SignalChannel.NONE
                 curr_reason = "Price within Donchian 20 bands"
                 if current_pos and current_pos.side != PositionSide.FLAT:
-                    if current_pos.side == PositionSide.LONG and curr_bar.close < sig_ev.exit_donchian_low:
-                        curr_action = SignalAction.CLOSE_BUY
-                        curr_channel = SignalChannel.DC20_BREAKOUT
-                        curr_reason = f"Exit Long: Close ({curr_bar.close:.2f}) < Exit Low ({sig_ev.exit_donchian_low:.2f})"
-                    elif current_pos.side == PositionSide.SHORT and curr_bar.close > sig_ev.exit_donchian_high:
-                        curr_action = SignalAction.CLOSE_SELL
-                        curr_channel = SignalChannel.DC20_BREAKOUT
-                        curr_reason = f"Exit Short: Close ({curr_bar.close:.2f}) > Exit High ({sig_ev.exit_donchian_high:.2f})"
+                    rev_mode = getattr(settings.signal, "reversal_exit_mode", "intrabar")
+                    curr_action, curr_channel, curr_reason = evaluate_live_reversal_exit(
+                        mode=rev_mode,
+                        current_pos=current_pos,
+                        curr_bar_close=curr_bar.close,
+                        fresh_sig_ev=fresh_sig_ev,
+                        exit_donchian_high=sig_ev.exit_donchian_high,
+                        exit_donchian_low=sig_ev.exit_donchian_low,
+                    )
                 elif pos_side == PositionSide.FLAT:
                     if check_entry_freeze(curr_bar.timestamp):
                         curr_reason = f"ENTRY_FREEZE: Pre-Weekend Risk Gate Active (Friday {curr_bar.timestamp.strftime('%H:%M')} >= 18:00 Server Time)"

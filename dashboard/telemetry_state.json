@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-02 05:44:03",
+  "timestamp": "2026-12-02 05:56:11",
   "account": {
     "login": 272576224,
     "server": "Exness-MT5Trial14",
@@ -35,7 +35,7 @@
     {
       "symbol": "EURUSD",
       "class": "FX Major",
-      "price": 1.08559,
+      "price": 1.08575,
       "regime": "TRENDING_BEAR",
       "adx": 34.3,
       "chop": 28.8,
@@ -46,7 +46,7 @@
     {
       "symbol": "GBPUSD",
       "class": "FX Major",
-      "price": 1.3014000000000001,
+      "price": 1.30148,
       "regime": "TRENDING_BEAR",
       "adx": 29.2,
       "chop": 32.6,
@@ -57,7 +57,7 @@
     {
       "symbol": "USDJPY",
       "class": "FX Major",
-      "price": 160.798,
+      "price": 160.779,
       "regime": "TRENDING_BULL",
       "adx": 29.5,
       "chop": 23.2,
@@ -68,7 +68,7 @@
     {
       "symbol": "AUDUSD",
       "class": "FX Major",
-      "price": 0.66219,
+      "price": 0.66218,
       "regime": "RANGING",
       "adx": 21.7,
       "chop": 44.9,
@@ -79,7 +79,7 @@
     {
       "symbol": "NZDUSD",
       "class": "FX Major",
-      "price": 0.54171,
+      "price": 0.54176,
       "regime": "RANGING",
       "adx": 26.2,
       "chop": 39.3,
@@ -90,7 +90,7 @@
     {
       "symbol": "GBPJPY",
       "class": "FX Cross",
-      "price": 209.289,
+      "price": 209.263,
       "regime": "RANGING",
       "adx": 18.5,
       "chop": 41.0,
@@ -101,7 +101,7 @@
     {
       "symbol": "EURGBP",
       "class": "FX Cross",
-      "price": 0.83398,
+      "price": 0.83396,
       "regime": "RANGING",
       "adx": 15.0,
       "chop": 61.5,
@@ -112,7 +112,7 @@
     {
       "symbol": "AUDJPY",
       "class": "FX Cross",
-      "price": 106.499,
+      "price": 106.482,
       "regime": "RANGING",
       "adx": 30.8,
       "chop": 49.4,
@@ -178,7 +178,7 @@
     {
       "symbol": "BTCUSD",
       "class": "Cryptocurrency",
-      "price": 59668.12,
+      "price": 59734.06,
       "regime": "RANGING",
       "adx": 18.3,
       "chop": 61.5,
@@ -189,7 +189,7 @@
     {
       "symbol": "ETHUSD",
       "class": "Cryptocurrency",
-      "price": 1652.72,
+      "price": 1659.24,
       "regime": "RANGING",
       "adx": 20.6,
       "chop": 56.6,

@@ -1,0 +1,42 @@
+{
+  "bars_analyzed_per_asset": 500,
+  "assets_count": 11,
+  "baseline": {
+    "count": 53,
+    "win_rate": 58.5,
+    "net_pnl": 1217.38,
+    "profit_factor": 2.29,
+    "max_dd": 185.51,
+    "by_channel": {
+      "DC20_BREAKOUT": {
+        "trades": 53,
+        "net_pnl": 1217.38,
+        "win_rate": 58.5
+      }
+    }
+  },
+  "multi_path": {
+    "count": 209,
+    "win_rate": 54.1,
+    "net_pnl": 2560.18,
+    "profit_factor": 1.6,
+    "max_dd": 368.08,
+    "by_channel": {
+      "CARVER_FC": {
+        "trades": 109,
+        "net_pnl": 1490.98,
+        "win_rate": 58.7
+      },
+      "DC20_BREAKOUT": {
+        "trades": 15,
+        "net_pnl": 191.94,
+        "win_rate": 46.7
+      },
+      "PULLBACK_MID20": {
+        "trades": 85,
+        "net_pnl": 877.26,
+        "win_rate": 49.4
+      }
+    }
+  }
+}

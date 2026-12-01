@@ -278,7 +278,8 @@ regime:
 signal:
   entry_channel_period: 20      # Donchian Breakout 20 bars
   exit_channel_period: 10       # Donchian Exit 10 bars ngược chiều
-  enable_reversal_exit: false   # Vô hiệu hóa DC10 Reversal Exit (Bảo vệ lợi nhuận Trailing Stop)
+  enable_reversal_exit: false   # Vô hiệu hóa DC10 Reversal Exit ở SignalEngine
+  reversal_exit_mode: "intrabar" # Chế độ thoát DC10 live: intrabar | closed_bar | off (mặc định = hành vi live hiện tại)
 
 # 3. Tri chỉ - Volatility Targeting & Money Management Engine
 risk:

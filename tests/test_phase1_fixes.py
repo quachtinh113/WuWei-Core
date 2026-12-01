@@ -239,3 +239,36 @@ def test_fix5_utc_timezone_entry_freeze_friday_derisk_and_daily_reset():
     assert snap2.timestamp.tzinfo == timezone.utc
     snap3 = eng.update_account_state(datetime(2026, 12, 2, 7, 5, tzinfo=tz_vn), 8950.0, 8950.0)   # 00:05 UTC Dec 2 (new UTC day!)
     assert snap3.daily_starting_equity == 8950.0
+
+
+# ==============================================================================
+# FIX 6: reversal_exit_mode = intrabar | closed_bar | off (default = intrabar)
+# ==============================================================================
+
+def test_fix6_reversal_exit_modes_and_default():
+    from core.types import Position, PositionSide
+    from live_trade import evaluate_live_reversal_exit
+
+    settings = get_settings()
+    assert settings.signal.reversal_exit_mode == "intrabar"
+
+    pos = Position(
+        symbol="EURUSD", side=PositionSide.LONG, volume=0.1,
+        entry_price=1.1000, entry_time=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+        current_price=1.0940, stop_loss=1.0900, atr_at_entry=0.0020,
+    )
+    closed_exit_sig = _make_signal("EURUSD", action=SignalAction.CLOSE_BUY)
+
+    # 1. intrabar fires even when fresh_sig_ev is None
+    act_i, _, _ = evaluate_live_reversal_exit("intrabar", pos, 1.0940, None, 1.1050, 1.0950)
+    assert act_i == SignalAction.CLOSE_BUY
+
+    # 2. closed_bar does NOT fire mid-bar (fresh_sig_ev is None), fires on closed bar signal
+    act_c_mid, _, _ = evaluate_live_reversal_exit("closed_bar", pos, 1.0940, None, 1.1050, 1.0950)
+    act_c_close, _, _ = evaluate_live_reversal_exit("closed_bar", pos, 1.0940, closed_exit_sig, 1.1050, 1.0950)
+    assert act_c_mid == SignalAction.NONE
+    assert act_c_close == SignalAction.CLOSE_BUY
+
+    # 3. off never fires even with closed-bar exit signal
+    act_off, _, _ = evaluate_live_reversal_exit("off", pos, 1.0940, closed_exit_sig, 1.1050, 1.0950)
+    assert act_off == SignalAction.NONE

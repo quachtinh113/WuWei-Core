@@ -175,7 +175,11 @@ class SignalEngine:
         reason = ""
 
         # 1. Kiểm tra tín hiệu thoát lệnh (Exit Signal) trước (Donchian Reversal Exit)
-        if getattr(self.config, "enable_reversal_exit", True):
+        rev_mode = getattr(self.config, "reversal_exit_mode", "intrabar")
+        allow_closed_bar_exit = (rev_mode == "closed_bar") or (
+            rev_mode != "off" and getattr(self.config, "enable_reversal_exit", True)
+        )
+        if allow_closed_bar_exit:
             if current_position == PositionSide.LONG and bar.close < exit_low:
                 action = SignalAction.CLOSE_BUY
                 channel = SignalChannel.DC20_BREAKOUT
