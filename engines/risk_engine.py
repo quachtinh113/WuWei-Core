@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from config.settings import CarverConfigModel, RiskConfig, SymbolSpecification
@@ -23,6 +23,7 @@ from core.types import (
     PositionSide,
     SignalAction,
     SignalChannel,
+    ensure_utc,
 )
 
 MAX_USD_RISK_PER_TRADE: float = 50.0
@@ -108,7 +109,8 @@ class RiskEngine:
         """
         Cập nhật trạng thái số dư tài khoản theo từng chu kỳ nến và kiểm tra Circuit Breaker / Daily Lock.
         """
-        date_today = timestamp.date()
+        ts_utc = ensure_utc(timestamp)
+        date_today = ts_utc.date()
         if self.current_day is None or date_today > self.current_day:
             self.current_day = date_today
             self.daily_starting_equity = current_equity
@@ -120,7 +122,7 @@ class RiskEngine:
 
         # Kiểm tra mở khóa Circuit Breaker nếu đã hết thời gian phạt
         if self.circuit_breaker_active and self.circuit_breaker_until is not None:
-            if timestamp >= self.circuit_breaker_until:
+            if ts_utc >= ensure_utc(self.circuit_breaker_until):
                 self.circuit_breaker_active = False
                 self.circuit_breaker_until = None
                 self.daily_freeze_mode = False
@@ -152,15 +154,15 @@ class RiskEngine:
         if is_live_scale and max_loss_usd > 0 and daily_pnl <= -max_loss_usd and not self.daily_freeze_mode:
             self.daily_freeze_mode = True
             self.circuit_breaker_active = True
-            self.circuit_breaker_until = timestamp + timedelta(hours=24)
+            self.circuit_breaker_until = ts_utc + timedelta(hours=24)
 
         # 2. Kích hoạt Circuit Breaker nếu chạm giới hạn 3.0% Max Daily DD
         if daily_dd_pct >= self.config.max_daily_drawdown_pct and not self.circuit_breaker_active:
             self.circuit_breaker_active = True
-            self.circuit_breaker_until = timestamp + timedelta(hours=24)
+            self.circuit_breaker_until = ts_utc + timedelta(hours=24)
 
         return AccountSnapshot(
-            timestamp=timestamp,
+            timestamp=ts_utc,
             balance=current_balance,
             equity=current_equity,
             margin_used=margin_used,
@@ -192,15 +194,17 @@ class RiskEngine:
         trong vòng lookback_hours (mặc định 24h).
         Chặn đứng tình trạng 'cưa chân bàn' và whipsaw lặp đi lặp lại trên một tài sản cụ thể.
         """
+        now_utc = ensure_utc(current_time)
         clean_target = symbol.replace("m", "").replace("_", "").upper()
 
         # 1. Kiểm tra nếu symbol đang trong thời gian cooldown đã kích hoạt trước đó
         for s_key, expire_time in list(self.symbol_cooldowns.items()):
             s_clean = s_key.replace("m", "").replace("_", "").upper()
             if s_clean == clean_target:
-                if current_time < expire_time:
-                    remaining_hours = (expire_time - current_time).total_seconds() / 3600.0
-                    return True, f"ASSET_COOLDOWN: {symbol} is locked for next {remaining_hours:.1f}h (until {expire_time.strftime('%H:%M:%S')}) after {max_consecutive_losses} consecutive losses."
+                expire_utc = ensure_utc(expire_time)
+                if now_utc < expire_utc:
+                    remaining_hours = (expire_utc - now_utc).total_seconds() / 3600.0
+                    return True, f"ASSET_COOLDOWN: {symbol} is locked for next {remaining_hours:.1f}h (until {expire_utc.strftime('%H:%M:%S')} UTC) after {max_consecutive_losses} consecutive losses."
                 else:
                     del self.symbol_cooldowns[s_key]
 
@@ -208,7 +212,7 @@ class RiskEngine:
             return False, None
 
         # 2. Quét lịch sử deals đóng để phát hiện chuỗi thua mới
-        cutoff_time = current_time - timedelta(hours=lookback_hours)
+        cutoff_time = now_utc - timedelta(hours=lookback_hours)
         sym_deals = []
         for d in closed_deals:
             d_sym = getattr(d, "symbol", "")
@@ -217,7 +221,7 @@ class RiskEngine:
             d_time_raw = getattr(d, "time", None)
             if d_time_raw is None:
                 continue
-            d_time = datetime.fromtimestamp(d_time_raw) if isinstance(d_time_raw, (int, float)) else d_time_raw
+            d_time = datetime.fromtimestamp(d_time_raw, tz=timezone.utc) if isinstance(d_time_raw, (int, float)) else ensure_utc(d_time_raw)
             if d_time >= cutoff_time:
                 sym_deals.append((d_time, d))
 
@@ -240,9 +244,9 @@ class RiskEngine:
             last_loss_time = recent_deals[-1][0]
             cooldown_until = last_loss_time + timedelta(hours=cooldown_hours)
             self.symbol_cooldowns[symbol] = cooldown_until
-            if current_time < cooldown_until:
-                remaining_hours = (cooldown_until - current_time).total_seconds() / 3600.0
-                return True, f"ASSET_COOLDOWN: {symbol} triggered {cooldown_hours:.0f}h cooldown (until {cooldown_until.strftime('%H:%M:%S')}) after {max_consecutive_losses} consecutive losses."
+            if now_utc < cooldown_until:
+                remaining_hours = (cooldown_until - now_utc).total_seconds() / 3600.0
+                return True, f"ASSET_COOLDOWN: {symbol} triggered {cooldown_hours:.0f}h cooldown (until {cooldown_until.strftime('%H:%M:%S')} UTC) after {max_consecutive_losses} consecutive losses."
 
         return False, None
 
@@ -302,11 +306,7 @@ class RiskEngine:
         # 2b. Kiểm tra khung giờ tử thần (Toxic Hours Filter: 02:00-04:00, 08:00, 23:00 UTC)
         if getattr(self.config, "toxic_hours_filter_enabled", True):
             toxic_hours = getattr(self.config, "toxic_hours", [2, 3, 8, 23])
-            sig_time = signal.timestamp
-            try:
-                utc_hour = sig_time.astimezone(timezone.utc).hour
-            except Exception:
-                utc_hour = sig_time.hour
+            utc_hour = ensure_utc(signal.timestamp).hour
             if utc_hour in toxic_hours:
                 return None, None
 
@@ -537,8 +537,10 @@ class RiskEngine:
         if not time_stop_enabled or atr <= 0:
             return False, None
 
-        open_time = getattr(position, "open_time", getattr(position, "entry_time", current_time))
-        holding_hours = (current_time - open_time).total_seconds() / 3600.0
+        now_utc = ensure_utc(current_time)
+        open_time = getattr(position, "open_time", getattr(position, "entry_time", now_utc))
+        open_utc = ensure_utc(open_time)
+        holding_hours = (now_utc - open_utc).total_seconds() / 3600.0
 
         open_price = getattr(position, "open_price", getattr(position, "entry_price", current_price))
         pos_side = getattr(position, "side", getattr(position, "type", PositionSide.LONG))
@@ -553,8 +555,8 @@ class RiskEngine:
         else:
             unrealized_pnl_atr = (open_price - current_price) / atr
 
-        # 1. Pre-Weekend De-risking (Thứ Sáu, sau 20:00)
-        if time_stop_friday_derisk and current_time.weekday() == 4 and current_time.hour >= 20:
+        # 1. Pre-Weekend De-risking (Thứ Sáu, sau 20:00 UTC)
+        if time_stop_friday_derisk and now_utc.weekday() == 4 and now_utc.hour >= 20:
             if unrealized_pnl_atr < time_stop_min_profit_atr:
                 return True, ExitReason.FRIDAY_DERISK.value
 

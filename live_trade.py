@@ -14,7 +14,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 from dotenv import load_dotenv
@@ -318,7 +318,7 @@ def main():
             recent_closed_deals = connector.get_recent_closed_deals(hours=getattr(settings.risk, "anti_streak_lookback_hours", 24.0))
 
             snapshot = risk_engine.update_account_state(
-                timestamp=datetime.now(),
+                timestamp=datetime.now(timezone.utc),
                 current_equity=current_equity,
                 current_balance=current_balance,
                 margin_used=acc_state["margin"],
@@ -464,7 +464,7 @@ def main():
                     elif (stag_eval := risk_engine.evaluate_stagnation_exit(
                         position=current_pos,
                         current_price=curr_bar.close,
-                        current_time=datetime.now(),
+                        current_time=datetime.now(timezone.utc),
                         atr=atr_val,
                         adx=regime_ev.adx,
                         config=settings.risk

@@ -198,3 +198,44 @@ def test_fix4_mt5_get_recent_closed_deals_and_anti_streak_cooldown(monkeypatch):
     order, _ = eng.evaluate_order(sig, current_price=0.84, account=snap, open_positions={})
     assert order is None
     assert "EURGBP" in eng.symbol_cooldowns
+
+
+# ==============================================================================
+# FIX 5: UTC-aware datetimes across ENTRY_FREEZE, FRIDAY_DERISK, daily reset
+# ==============================================================================
+
+def test_fix5_utc_timezone_entry_freeze_friday_derisk_and_daily_reset():
+    from datetime import timedelta
+    from core.types import Position, PositionSide, ensure_utc
+    from engines.signal_engine import check_entry_freeze
+
+    tz_vn = timezone(timedelta(hours=7))
+
+    # Friday 19:00 VN = Friday 12:00 UTC -> MUST NOT trigger ENTRY_FREEZE or FRIDAY_DERISK
+    fri_19_vn = datetime(2026, 11, 27, 19, 0, tzinfo=tz_vn)
+    assert check_entry_freeze(fri_19_vn) is False
+
+    # Saturday 01:00 VN = Friday 18:00 UTC -> MUST trigger ENTRY_FREEZE
+    sat_01_vn = datetime(2026, 11, 28, 1, 0, tzinfo=tz_vn)
+    assert check_entry_freeze(sat_01_vn) is True
+
+    # FRIDAY_DERISK: Friday 21:00 VN (14:00 UTC) -> False; Saturday 03:00 VN (Friday 20:00 UTC) -> True
+    eng = RiskEngine(RiskConfig(), {}, carver_config=CarverConfigModel(enabled=False))
+    eng.reset(9000.0)
+    pos = Position(
+        symbol="EURUSD", side=PositionSide.LONG, volume=0.1,
+        entry_price=1.1000, entry_time=datetime(2026, 11, 27, 10, 0, tzinfo=timezone.utc),
+        current_price=1.1002, stop_loss=1.0980, atr_at_entry=0.0010,
+    )
+    hit_vn_21, _ = eng.evaluate_stagnation_exit(pos, 1.1002, datetime(2026, 11, 27, 21, 0, tzinfo=tz_vn), 0.0010, 25.0)
+    hit_utc_20, reason_utc_20 = eng.evaluate_stagnation_exit(pos, 1.1002, datetime(2026, 11, 28, 3, 0, tzinfo=tz_vn), 0.0010, 25.0)
+    assert hit_vn_21 is False
+    assert hit_utc_20 is True and reason_utc_20 == "FRIDAY_DERISK"
+
+    # Daily equity reset must happen at 00:00 UTC (07:00 VN), NOT 00:00 VN (17:00 UTC)
+    snap1 = eng.update_account_state(datetime(2026, 12, 1, 23, 30, tzinfo=tz_vn), 9000.0, 9000.0)  # 16:30 UTC Dec 1
+    snap2 = eng.update_account_state(datetime(2026, 12, 2, 1, 0, tzinfo=tz_vn), 8950.0, 8950.0)   # 18:00 UTC Dec 1 (same UTC day!)
+    assert snap2.daily_starting_equity == 9000.0
+    assert snap2.timestamp.tzinfo == timezone.utc
+    snap3 = eng.update_account_state(datetime(2026, 12, 2, 7, 5, tzinfo=tz_vn), 8950.0, 8950.0)   # 00:05 UTC Dec 2 (new UTC day!)
+    assert snap3.daily_starting_equity == 8950.0

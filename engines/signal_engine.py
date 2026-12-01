@@ -15,7 +15,7 @@ import numpy as np
 from config.settings import SignalConfig
 from core.carver_quant import MultiHorizonForecastCombiner
 from core.events import BarEvent, RegimeEvent, SignalEvent
-from core.types import PositionSide, RegimeState, SignalAction, SignalChannel
+from core.types import PositionSide, RegimeState, SignalAction, SignalChannel, ensure_utc
 
 ENTRY_FREEZE_HOUR: int = 18
 
@@ -23,10 +23,13 @@ ENTRY_FREEZE_HOUR: int = 18
 def check_entry_freeze(timestamp) -> bool:
     """
     Khóa vòng lặp Friday De-risk (ENTRY_FREEZE):
-    Tự động kích hoạt sau 18:00 Server Time mỗi thứ Sáu (weekday == 4).
+    Tự động kích hoạt sau 18:00 UTC / Server Time mỗi thứ Sáu (weekday == 4).
     Chốt chặn này từ chối toàn bộ tín hiệu mở mới, để risk_engine.py chuyên tâm
-    thanh lý các vị thế đang tồn đọng trước 20:45 mà không gây ra vòng lặp đóng/mở.
+    thanh lý các vị thế đang tồn đọng trước 20:45 UTC mà không gây ra vòng lặp đóng/mở.
     """
+    if isinstance(timestamp, datetime):
+        ts_utc = ensure_utc(timestamp)
+        return ts_utc.weekday() == 4 and ts_utc.hour >= ENTRY_FREEZE_HOUR
     if hasattr(timestamp, "weekday") and hasattr(timestamp, "hour"):
         return timestamp.weekday() == 4 and timestamp.hour >= ENTRY_FREEZE_HOUR
     return False

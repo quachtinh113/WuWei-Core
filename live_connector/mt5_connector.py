@@ -8,7 +8,7 @@ import collections
 import os
 from pathlib import Path
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
@@ -178,7 +178,7 @@ class MT5Connector:
 
         bars: List[BarEvent] = []
         for r in rates:
-            ts = datetime.fromtimestamp(r["time"])
+            ts = datetime.fromtimestamp(r["time"], tz=timezone.utc)
             bar = BarEvent(
                 symbol=generic_symbol,
                 timestamp=ts,
@@ -196,8 +196,9 @@ class MT5Connector:
         if not self.is_connected:
             return []
         try:
-            from_time = datetime.now() - timedelta(hours=hours)
-            deals = mt5.history_deals_get(from_time, datetime.now())
+            now_utc = datetime.now(timezone.utc)
+            from_time = now_utc - timedelta(hours=hours)
+            deals = mt5.history_deals_get(from_time, now_utc)
             if deals is None:
                 return []
             return [d for d in deals if d.entry == 1]
@@ -457,7 +458,7 @@ class MT5Connector:
                 side=side,
                 volume=float(p.volume),
                 entry_price=float(p.price_open),
-                entry_time=datetime.fromtimestamp(p.time),
+                entry_time=datetime.fromtimestamp(p.time, tz=timezone.utc),
                 current_price=float(p.price_current),
                 stop_loss=float(p.sl),
                 take_profit=float(p.tp) if p.tp else None,

@@ -5,9 +5,16 @@ Institutional Systematic Trading Data Structures
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, List, Optional
+
+
+def ensure_utc(dt: datetime) -> datetime:
+    """Chuẩn hóa mọi datetime về UTC-aware (naive datetime được hiểu là UTC)."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class RegimeState(str, Enum):
