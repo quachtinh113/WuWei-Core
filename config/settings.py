@@ -106,6 +106,15 @@ class RiskConfig(BaseModel):
     # Khóa phiên giao dịch Toxic Hours (02:00-04:00, 08:00, 23:00 UTC)
     toxic_hours_filter_enabled: bool = Field(True, description="Chặn mở lệnh mới trong các khung giờ mỏng thanh khoản / Rollover")
     toxic_hours: List[int] = Field(default_factory=lambda: [2, 3, 8, 23], description="Danh sách các giờ UTC bị khóa mở vị thế mới")
+    # Dynamic ATR Trailing Stop (chuyển từ hardcode live_trade.py vào config, mặc định = giá trị live hiện tại)
+    trailing_activation_atr_mult: float = Field(1.5, gt=0.0, le=10.0, description="Ngưỡng lãi tối thiểu (x ATR) để kích hoạt trailing stop")
+    trailing_dist_atr_mult: float = Field(1.5, gt=0.0, le=10.0, description="Khoảng đệm trailing stop (x ATR)")
+    trailing_lock_activation_atr_mult: float = Field(1.0, gt=0.0, le=10.0, description="Ngưỡng kích hoạt trailing khi DAILY_LOCK_MODE")
+    trailing_lock_dist_atr_mult: float = Field(1.0, gt=0.0, le=10.0, description="Khoảng đệm trailing khi DAILY_LOCK_MODE")
+    trailing_price_source: Literal["close", "extreme"] = Field(
+        "close",
+        description="Nguồn giá tính trailing stop: close (mặc định hiện tại) | extreme (từ đỉnh cao/đáy thấp nhất)",
+    )
 
     @field_validator("allow_dca", "allow_martingale", "allow_hedge")
     @classmethod

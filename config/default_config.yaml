@@ -306,6 +306,12 @@ risk:
   time_stop_max_hours: 48
   time_stop_min_profit_atr: 0.5
   time_stop_friday_derisk: true
+  # Dynamic ATR Trailing Stop (chuyển từ hardcode live_trade.py sang config)
+  trailing_activation_atr_mult: 1.5
+  trailing_dist_atr_mult: 1.5
+  trailing_lock_activation_atr_mult: 1.0
+  trailing_lock_dist_atr_mult: 1.0
+  trailing_price_source: "close" # "close" (hiện tại) | "extreme" (từ đỉnh/đáy vị thế)
 
 # 4. Hành vô vi - Execution & Trailing Exit Engine
 execution:

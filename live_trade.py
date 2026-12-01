@@ -511,11 +511,19 @@ def main():
                         clear_signal_cache(last_signal_events, sym)
                         order_status_str = f"[bold yellow]CLOSED ({exit_reason})[/]"
 
-                    # 2. Cơ chế Trailing Stop Động Chống Ăn Non (Chandelier ATR Trailing)
-                    # Mặc định kích hoạt khi lợi nhuận đạt tối thiểu >= 1.5 * ATR, giữ khoảng đệm đúng 1.5 * ATR cách giá hiện tại
-                    # Khi DAILY_LOCK_MODE kích hoạt (đạt mục tiêu $120/ngày), siết buffer xuống 1.0 * ATR để bảo toàn 75-80% lãi
-                    trail_act_mult = 1.0 if getattr(snapshot, "daily_lock_mode", False) else 1.5
-                    trail_dist_mult = 1.0 if getattr(snapshot, "daily_lock_mode", False) else 1.5
+                    # 2. Cơ chế Trailing Stop Động Chống Ăn Non (Chandelier ATR Trailing — đọc từ config)
+                    is_daily_lock = getattr(snapshot, "daily_lock_mode", False)
+                    trail_act_mult = (
+                        getattr(settings.risk, "trailing_lock_activation_atr_mult", 1.0)
+                        if is_daily_lock
+                        else getattr(settings.risk, "trailing_activation_atr_mult", 1.5)
+                    )
+                    trail_dist_mult = (
+                        getattr(settings.risk, "trailing_lock_dist_atr_mult", 1.0)
+                        if is_daily_lock
+                        else getattr(settings.risk, "trailing_dist_atr_mult", 1.5)
+                    )
+                    trail_src = getattr(settings.risk, "trailing_price_source", "close")
 
                     new_trail_sl = risk_engine.evaluate_trailing_stop(
                         position=current_pos,
@@ -523,7 +531,9 @@ def main():
                         atr=atr_val,
                         pip_size=pip_size,
                         activation_atr_mult=trail_act_mult,
-                        trailing_dist_atr_mult=trail_dist_mult
+                        trailing_dist_atr_mult=trail_dist_mult,
+                        peak_price=peak_profit_prices.get(sym),
+                        price_source=trail_src,
                     )
                     if new_trail_sl is not None:
                         console.print(f"[bold green]📈 TRAILING STOP ADVANCED ON {sym}:[/] Moving SL {current_pos.stop_loss:.4f} -> {new_trail_sl:.4f}")

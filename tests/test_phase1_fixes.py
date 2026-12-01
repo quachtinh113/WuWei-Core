@@ -272,3 +272,31 @@ def test_fix6_reversal_exit_modes_and_default():
     # 3. off never fires even with closed-bar exit signal
     act_off, _, _ = evaluate_live_reversal_exit("off", pos, 1.0940, closed_exit_sig, 1.1050, 1.0950)
     assert act_off == SignalAction.NONE
+
+
+# ==============================================================================
+# FIX 7: Trailing stop config params + close vs extreme price source
+# ==============================================================================
+
+def test_fix7_trailing_stop_config_defaults_and_price_sources(monkeypatch):
+    from core.types import Position, PositionSide
+
+    monkeypatch.setitem(sys.modules, "MetaTrader5", None)
+    settings = get_settings()
+    assert settings.risk.trailing_activation_atr_mult == 1.5
+    assert settings.risk.trailing_dist_atr_mult == 1.5
+    assert settings.risk.trailing_lock_activation_atr_mult == 1.0
+    assert settings.risk.trailing_lock_dist_atr_mult == 1.0
+    assert settings.risk.trailing_price_source == "close"
+
+    eng = RiskEngine(settings.risk, {}, carver_config=CarverConfigModel(enabled=False))
+    pos = Position(
+        symbol="EURUSD", side=PositionSide.LONG, volume=0.1,
+        entry_price=1.1000, entry_time=datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc),
+        current_price=1.1010, stop_loss=1.0980, atr_at_entry=0.0010,
+    )
+    # Current close (+1.0 ATR) < 1.5 ATR activation, while peak (+2.0 ATR) >= 1.5 ATR:
+    sl_close = eng.evaluate_trailing_stop(pos, current_price=1.1010, atr=0.0010, pip_size=0.0001, peak_price=1.1020, price_source="close")
+    sl_extreme = eng.evaluate_trailing_stop(pos, current_price=1.1010, atr=0.0010, pip_size=0.0001, peak_price=1.1020, price_source="extreme")
+    assert sl_close is None
+    assert sl_extreme == pytest.approx(1.1005, abs=1e-5)

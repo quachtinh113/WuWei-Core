@@ -574,19 +574,28 @@ class RiskEngine:
         current_price: float,
         atr: float,
         pip_size: float = 0.0001,
-        activation_atr_mult: float = 1.5,
-        trailing_dist_atr_mult: float = 1.5,
+        activation_atr_mult: Optional[float] = None,
+        trailing_dist_atr_mult: Optional[float] = None,
+        peak_price: Optional[float] = None,
+        price_source: Optional[str] = None,
     ) -> Optional[float]:
         """
         Cơ chế Trailing Stop Động Chống Ăn Non (Chandelier ATR Trailing Stop):
-        1. Ngưỡng kích hoạt (Activation Threshold): Lợi nhuận vị thế phải đạt >= activation_atr_mult * ATR (mặc định 1.5 * ATR).
-        2. Khoảng đệm bám đuổi (Trailing Distance): Khi đã kích hoạt, giữ SL cách giá hiện tại đúng trailing_dist_atr_mult * ATR (mặc định 1.5 * ATR).
-        3. Bảo toàn hướng có lợi: Chỉ dời SL khi new_sl cải thiện SL hiện tại tối thiểu 1 pip (không bao giờ nới lỏng SL làm tăng rủi ro).
+        1. Ngưỡng kích hoạt (Activation Threshold): Lợi nhuận vị thế phải đạt >= activation_atr_mult * ATR (mặc định từ config: 1.5 * ATR).
+        2. Khoảng đệm bám đuổi (Trailing Distance): Khi đã kích hoạt, giữ SL cách giá tham chiếu đúng trailing_dist_atr_mult * ATR (mặc định từ config: 1.5 * ATR).
+        3. Nguồn giá tham chiếu (`price_source`):
+           - "close" (mặc định): tính theo current_price (curr_bar.close).
+           - "extreme": tính theo đỉnh cao/đáy thấp nhất từ lúc mở vị thế (peak_price), vẫn bảo đảm SL hợp lệ so với current_price.
+        4. Bảo toàn hướng có lợi: Chỉ dời SL khi new_sl cải thiện SL hiện tại tối thiểu 1 pip (không bao giờ nới lỏng SL làm tăng rủi ro).
         
         Trả về new_sl (float) nếu cần cập nhật SL, hoặc None nếu chưa đủ điều kiện.
         """
         if atr <= 0:
             return None
+
+        act_mult = activation_atr_mult if activation_atr_mult is not None else getattr(self.config, "trailing_activation_atr_mult", 1.5)
+        dist_mult = trailing_dist_atr_mult if trailing_dist_atr_mult is not None else getattr(self.config, "trailing_dist_atr_mult", 1.5)
+        src = (price_source or getattr(self.config, "trailing_price_source", "close") or "close").lower()
 
         open_price = getattr(position, "open_price", getattr(position, "entry_price", getattr(position, "price_open", 0.0)))
         current_sl = getattr(position, "stop_loss", getattr(position, "sl", 0.0))
@@ -600,8 +609,8 @@ class RiskEngine:
             or str(pos_side).upper() in ("POSITIONSIDE.LONG", "BUY", "LONG", "0")
         )
 
-        activation_dist = activation_atr_mult * atr
-        trailing_dist = trailing_dist_atr_mult * atr
+        activation_dist = act_mult * atr
+        trailing_dist = dist_mult * atr
 
         # Kiểm tra bước giá tối thiểu và stops_level chống spam modify_stop_loss & TRADE_RETCODE_NO_CHANGES
         min_step = 1.0 * pip_size
@@ -616,16 +625,19 @@ class RiskEngine:
             pass
 
         if is_long:
-            unrealized_dist = current_price - open_price
+            ref_price = max(current_price, peak_price) if (src == "extreme" and peak_price is not None) else current_price
+            unrealized_dist = ref_price - open_price
             if unrealized_dist >= activation_dist:
-                new_sl = current_price - trailing_dist
-                if new_sl > current_sl + min_step:
+                new_sl = ref_price - trailing_dist
+                # Đảm bảo SL mới vẫn dưới giá hiện tại để tránh INVALID_STOPS
+                if new_sl < current_price and new_sl > current_sl + min_step:
                     return round(new_sl, 5)
         else:
-            unrealized_dist = open_price - current_price
+            ref_price = min(current_price, peak_price) if (src == "extreme" and peak_price is not None) else current_price
+            unrealized_dist = open_price - ref_price
             if unrealized_dist >= activation_dist:
-                new_sl = current_price + trailing_dist
-                if current_sl <= 0 or new_sl < current_sl - min_step:
+                new_sl = ref_price + trailing_dist
+                if new_sl > current_price and (current_sl <= 0 or new_sl < current_sl - min_step):
                     return round(new_sl, 5)
 
         return None
