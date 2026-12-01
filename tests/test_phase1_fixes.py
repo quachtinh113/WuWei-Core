@@ -300,3 +300,40 @@ def test_fix7_trailing_stop_config_defaults_and_price_sources(monkeypatch):
     sl_extreme = eng.evaluate_trailing_stop(pos, current_price=1.1010, atr=0.0010, pip_size=0.0001, peak_price=1.1020, price_source="extreme")
     assert sl_close is None
     assert sl_extreme == pytest.approx(1.1005, abs=1e-5)
+
+
+# ==============================================================================
+# FIX 8: Order comment includes signal_channel + audit log on SL modify & close
+# ==============================================================================
+
+def test_fix8_order_comment_and_audit_logging(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from live_connector import mt5_connector
+    from live_trade import build_order_comment
+
+    # 1. Comment formatting with signal_channel (<= 31 chars)
+    c1 = build_order_comment("BUY", SignalChannel.CARVER_FC)
+    c2 = build_order_comment("SELL", SignalChannel.PULLBACK_MID20)
+    c3 = build_order_comment("BUY", SignalChannel.DC20_BREAKOUT)
+    assert "CARVER_FC" in c1 and len(c1) <= 31
+    assert "PULLBACK_MID20" in c2 and len(c2) <= 31
+    assert "DC20_BREAKOUT" in c3 and len(c3) <= 31
+
+    # 2. Audit log records modify_stop_loss and close_position with reason
+    conn = mt5_connector.MT5Connector(login=0, password="", server="")
+    conn.audit_log_path = tmp_path / "test_audit.log"
+    conn.symbol_map["EURUSD"] = "EURUSDm"
+
+    monkeypatch.setattr(mt5_connector.mt5, "symbol_info", lambda s: SimpleNamespace(digits=5, point=1e-5))
+    monkeypatch.setattr(mt5_connector.mt5, "symbol_info_tick", lambda s: SimpleNamespace(bid=1.1050, ask=1.1052))
+    monkeypatch.setattr(mt5_connector.mt5, "positions_get", lambda ticket=None: [SimpleNamespace(symbol="EURUSDm", type=mt5_connector.mt5.POSITION_TYPE_BUY, volume=0.10)])
+    monkeypatch.setattr(mt5_connector.mt5, "order_send", lambda req: SimpleNamespace(retcode=mt5_connector.mt5.TRADE_RETCODE_DONE, price=1.1050, order=999))
+
+    assert conn.modify_stop_loss(12345, 1.10123, symbol="EURUSD", old_sl=1.09900, reason="Trailing Stop 1.5/1.5") is True
+    assert conn.close_position(12345, comment="WuWei TIME_STOP", reason="TIME_STOP") is True
+
+    log_text = conn.audit_log_path.read_text(encoding="utf-8")
+    assert "[SL_MODIFIED] Ticket=#12345" in log_text
+    assert "OldSL=1.09900 -> NewSL=1.10123" in log_text
+    assert "[POSITION_CLOSED] Ticket=#12345" in log_text
+    assert "Reason=TIME_STOP" in log_text

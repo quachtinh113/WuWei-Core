@@ -203,6 +203,13 @@ def evaluate_live_reversal_exit(
     return SignalAction.NONE, SignalChannel.NONE, "Price within Donchian 10 exit bands"
 
 
+def build_order_comment(side: str, signal_channel: Any) -> str:
+    """Tạo MT5 order comment (<= 31 ký tự) có gắn rõ signal_channel phục vụ đối soát."""
+    ch_val = getattr(signal_channel, "value", str(signal_channel or "NONE"))
+    ch_clean = str(ch_val).replace("SignalChannel.", "").strip() or "NONE"
+    return f"WuWei_{side.upper()[:4]}_{ch_clean}"[:31]
+
+
 def main():
     args = parse_args()
     console = Console()
@@ -488,7 +495,7 @@ def main():
                        (current_pos.side == PositionSide.SHORT and signal_ev.action in (SignalAction.CLOSE_SELL, SignalAction.BUY)):
                         console.print(f"[bold red]🛑 SIGNAL REVERSAL DETECTED ON {sym}:[/] Closing position #{current_pos.ticket} immediately!")
                         if is_live_mode and current_pos.ticket:
-                            if connector.close_position(current_pos.ticket, comment="WuWei Reversal Exit"):
+                            if connector.close_position(current_pos.ticket, comment="WuWei Reversal Exit", reason=signal_ev.reason or "Signal Reversal"):
                                 notifier.send_position_closed(sym, current_pos.side.value, curr_bar.close, current_pos.unrealized_pnl, "Signal Reversal", current_pos.ticket)
                         clear_signal_cache(last_signal_events, sym)
                         order_status_str = f"[bold red]CLOSED (Reversal)[/]"
@@ -506,7 +513,7 @@ def main():
                         comment = f"WuWei {exit_reason}"
                         console.print(f"[bold yellow]⏳ STAGNATION EXIT TRIGGERED ON {sym}:[/] Reason: {exit_reason} (Ticket #{current_pos.ticket})")
                         if is_live_mode and current_pos.ticket:
-                            if connector.close_position(current_pos.ticket, comment=comment):
+                            if connector.close_position(current_pos.ticket, comment=comment, reason=exit_reason):
                                 notifier.send_position_closed(sym, current_pos.side.value, curr_bar.close, current_pos.unrealized_pnl, exit_reason, current_pos.ticket)
                         clear_signal_cache(last_signal_events, sym)
                         order_status_str = f"[bold yellow]CLOSED ({exit_reason})[/]"
@@ -538,7 +545,13 @@ def main():
                     if new_trail_sl is not None:
                         console.print(f"[bold green]📈 TRAILING STOP ADVANCED ON {sym}:[/] Moving SL {current_pos.stop_loss:.4f} -> {new_trail_sl:.4f}")
                         if is_live_mode and current_pos.ticket:
-                            if connector.modify_stop_loss(current_pos.ticket, new_trail_sl, symbol=sym):
+                            if connector.modify_stop_loss(
+                                current_pos.ticket,
+                                new_trail_sl,
+                                symbol=sym,
+                                old_sl=current_pos.stop_loss,
+                                reason=f"Trailing Stop ({trail_act_mult}/{trail_dist_mult} ATR, {trail_src})",
+                            ):
                                 notifier.send_trailing_stop_updated(sym, current_pos.stop_loss, new_trail_sl, "Trailing Stop", current_pos.ticket)
 
                 # =============================================================
@@ -612,7 +625,7 @@ def main():
                                 instrument_weight=inst_weight,
                             )
                             if order_ev is not None:
-                                triggered_orders.append((sym, order_ev, curr_bar.close, signal_ev.carver_forecast, signal_ev.atr))
+                                triggered_orders.append((sym, order_ev, curr_bar.close, signal_ev.carver_forecast, signal_ev.atr, signal_ev.signal_channel))
                                 register_provisional_position(effective_positions, sym, order_ev, curr_bar.close, signal_ev.atr)
                                 order_status_str = f"[bold yellow]SIGNAL: {order_ev.side.value} {order_ev.volume:.2f}L[/]"
                             elif risk_reason:
@@ -727,10 +740,11 @@ def main():
             # Thực thi các lệnh kích hoạt
             if triggered_orders:
                 console.print(f"\n[bold green]⚡ TRIGGERED ORDERS IN THIS CYCLE: {len(triggered_orders)}[/]")
-                for sym, order_ev, c_price, forecast_val, atr_val in triggered_orders:
+                for sym, order_ev, c_price, forecast_val, atr_val, sig_ch in triggered_orders:
+                    order_comment = build_order_comment(order_ev.side.value, sig_ch)
                     console.print(
                         f"  -> [bold yellow]{order_ev.side.value} {order_ev.volume:.2f} lots {sym}[/] @ {c_price:.2f} | "
-                        f"SL={order_ev.stop_loss:.2f} | Forecast={forecast_val:+.1f} | ATR={atr_val:.2f}"
+                        f"SL={order_ev.stop_loss:.2f} | Forecast={forecast_val:+.1f} | ATR={atr_val:.2f} | Comment={order_comment}"
                     )
                     if is_live_mode:
                         ticket = connector.send_market_order(
@@ -738,7 +752,7 @@ def main():
                             side=order_ev.side.value,
                             volume=order_ev.volume,
                             stop_loss=order_ev.stop_loss,
-                            comment=f"WuWei_{order_ev.side.value[:4]}",
+                            comment=order_comment,
                             atr=atr_val,
                         )
                         if ticket:

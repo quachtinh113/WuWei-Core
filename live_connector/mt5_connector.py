@@ -374,36 +374,59 @@ class MT5Connector:
 
         exec_msg = (
             f"[ORDER_FILLED] Ticket=#{result.order} | {side} {norm_volume:.2f}L {broker_symbol} @ {result.price} | "
-            f"SL={stop_loss:.5f} | Retcode={result.retcode}"
+            f"SL={stop_loss:.5f} | Comment={comment[:31]} | Retcode={result.retcode}"
         )
         print(f"[MT5Connector SUCCESS] {exec_msg}")
         self._log_execution_audit(exec_msg)
         return result.order
 
-    def modify_stop_loss(self, ticket: int, new_sl: float, symbol: Optional[str] = None) -> bool:
-        """Cập nhật dời Stop Loss (Break-even hoặc Trailing Stop) trên Broker Server"""
-        digits = 2
+    def modify_stop_loss(
+        self,
+        ticket: int,
+        new_sl: float,
+        symbol: Optional[str] = None,
+        old_sl: Optional[float] = None,
+        reason: str = "Trailing Stop",
+    ) -> bool:
+        """Cập nhật dời Stop Loss (Break-even hoặc Trailing Stop) trên Broker Server và ghi audit log."""
+        digits = 5
+        broker_sym = symbol or ""
         if symbol:
             broker_sym = self.resolve_symbol(symbol) or symbol
             s_info = mt5.symbol_info(broker_sym)
             if s_info:
                 digits = s_info.digits
 
+        rounded_sl = float(round(new_sl, digits))
         request = {
             "action": mt5.TRADE_ACTION_SLTP,
             "position": ticket,
-            "sl": float(round(new_sl, digits)),
+            "sl": rounded_sl,
             "tp": 0.0,
         }
         res = mt5.order_send(request)
         if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+            old_str = f"{old_sl:.5f}" if old_sl is not None else "N/A"
+            self._log_execution_audit(
+                f"[SL_MODIFIED] Ticket=#{ticket} | {broker_sym or 'UNKNOWN'} | "
+                f"OldSL={old_str} -> NewSL={rounded_sl:.5f} | Reason={reason} | Retcode={res.retcode}"
+            )
             return True
         err = res.retcode if res else mt5.last_error()
+        self._log_execution_audit(
+            f"[SL_MODIFY_FAILED] Ticket=#{ticket} | {broker_sym or 'UNKNOWN'} | "
+            f"TargetSL={rounded_sl:.5f} | Reason={reason} | Error={err}"
+        )
         print(f"[MT5Connector WARNING] modify_stop_loss failed for #{ticket}: {err}")
         return False
 
-    def close_position(self, ticket: int, comment: str = "WuWei Close") -> bool:
-        """Đóng vị thế theo Ticket ID bằng lệnh ngược chiều"""
+    def close_position(
+        self,
+        ticket: int,
+        comment: str = "WuWei Close",
+        reason: str = "",
+    ) -> bool:
+        """Đóng vị thế theo Ticket ID bằng lệnh ngược chiều và ghi rõ lý do đóng vào audit log."""
         positions = mt5.positions_get(ticket=ticket)
         if not positions or len(positions) == 0:
             print(f"[MT5Connector WARNING] Position #{ticket} not found to close.")
@@ -419,6 +442,7 @@ class MT5Connector:
         is_buy = pos.type == mt5.POSITION_TYPE_BUY
         order_type = mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY
         price = tick.bid if is_buy else tick.ask
+        close_reason = reason or comment
 
         request = {
             "action": mt5.TRADE_ACTION_DEAL,
@@ -435,9 +459,18 @@ class MT5Connector:
         }
         result = mt5.order_send(request)
         if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+            self._log_execution_audit(
+                f"[POSITION_CLOSED] Ticket=#{ticket} | {broker_symbol} | "
+                f"{'BUY' if is_buy else 'SELL'} {pos.volume:.2f}L @ {result.price} | "
+                f"Reason={close_reason} | Comment={comment[:31]} | Retcode={result.retcode}"
+            )
             print(f"[MT5Connector SUCCESS] Position #{ticket} closed at {result.price} (PnL recorded)")
             return True
         err = result.retcode if result else mt5.last_error()
+        self._log_execution_audit(
+            f"[POSITION_CLOSE_FAILED] Ticket=#{ticket} | {broker_symbol} | "
+            f"Reason={close_reason} | Error={err}"
+        )
         print(f"[MT5Connector ERROR] Close position #{ticket} failed: {err}")
         return False
 
