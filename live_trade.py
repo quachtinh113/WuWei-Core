@@ -38,7 +38,7 @@ load_dotenv(CURRENT_DIR / ".env")
 
 from config.settings import get_settings
 from core.events import SignalEvent
-from core.types import ExitReason, Position, PositionSide, RegimeState, SignalAction
+from core.types import ExitReason, Position, PositionSide, RegimeState, SignalAction, SignalChannel
 from engines.execution_engine import ExecutionEngine
 from engines.portfolio_allocator import PortfolioAllocator, SECTOR_MAP
 from engines.regime_engine import RegimeEngine
@@ -136,14 +136,15 @@ def main():
     tf = args.timeframe
     dashboard_json_path = CURRENT_DIR / "dashboard" / "telemetry_state.json"
 
-    # Xác định danh sách symbols
+    # Xác định danh sách symbols (Lọc bỏ các cặp Toxic đã cấu hình trong system.excluded_symbols)
+    excluded = [s.upper() for s in getattr(settings.system, "excluded_symbols", [])]
     if args.symbols.strip().upper() == "ALL":
-        target_symbols = list(settings.symbols.keys())
+        target_symbols = [s for s in settings.symbols.keys() if s.upper() not in excluded]
     else:
         raw_list = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
-        target_symbols = [s for s in raw_list if s in settings.symbols]
+        target_symbols = [s for s in raw_list if s in settings.symbols and s.upper() not in excluded]
         if not target_symbols:
-            target_symbols = list(settings.symbols.keys())
+            target_symbols = [s for s in settings.symbols.keys() if s.upper() not in excluded]
 
     login_val = os.getenv("MT5_LOGIN") or os.getenv("MT5_ACCOUNT") or "0"
     login = int(login_val)
@@ -157,12 +158,15 @@ def main():
     notifier = TelegramNotifier()
 
     banner = (
-        "[bold cyan]WUWEI CORE — FULL INSTITUTIONAL 4-STAGE PIPELINE[/bold cyan]\n"
+        "[bold cyan]WUWEI CORE — FULL INSTITUTIONAL 4-STAGE PIPELINE (WEEK 48)[/bold cyan]\n"
         "[italic yellow]Triết lý Vô Vi x Định Lượng Robert Carver (pysystemtrade)[/italic yellow]\n\n"
+        f"  • [bold white]Process ID (PID):[/] [bold magenta]{os.getpid()}[/] | [bold white]Server Time / Local:[/] [bold cyan]{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}[/]\n"
         f"  • [bold white]Master Account:[/] [bold green]{login}[/] | [bold white]Server:[/] [bold green]{server}[/]\n"
         f"  • [bold white]Universe:[/] [bold yellow]{len(target_symbols)} Assets[/] ({', '.join(target_symbols[:6])}...)\n"
+        f"  • [bold white]Risk Sizing:[/] [bold green]{settings.risk.risk_per_trade_pct * 100:.2f}% Equity[/] | [bold white]Reversal Exit (DC10):[/] [bold green]{getattr(settings.signal, 'enable_reversal_exit', True)}[/]\n"
+        f"  • [bold white]Anti-Streak Cooldown:[/] [bold green]{getattr(settings.risk, 'anti_streak_cooldown_enabled', True)}[/] (Max {getattr(settings.risk, 'anti_streak_max_losses', 2)} losses/24h -> 12h cooldown)\n"
         f"  • [bold white]Stage 1 (Lifecycle):[/] [bold green]Active (Break-even, Trailing Stop, Reversal Exit)[/]\n"
-        f"  • [bold white]Stage 2 (Allocation):[/] [bold green]Active (Correlation Filter + Sector Risk Caps)[/]\n"
+        f"  • [bold white]Stage 2 (Allocation):[/] [bold green]Active (Correlation Filter, Metals Decoupled, Equity Cap <= 2)[/]\n"
         f"  • [bold white]Stage 3 (Telemetry):[/] [bold green]Active (Telegram Alerts + Real-Time Web UI)[/]\n"
         f"  • [bold white]Stage 4 (Resilience):[/] [bold green]Active (Auto-Recovery Heartbeat & Fail-Safe)[/]\n"
         f"  • [bold white]Execution Mode:[/] [bold {'green' if is_live_mode else 'red'}]{'LIVE BROKER EXECUTION' if is_live_mode else 'DRY-RUN (Simulated)'}[/]"
@@ -277,6 +281,7 @@ def main():
 
             # Lấy danh sách vị thế mở thời gian thực từ MT5
             open_positions = connector.get_open_positions()
+            recent_closed_deals = connector.get_recent_closed_deals(hours=getattr(settings.risk, "anti_streak_lookback_hours", 24.0)) if is_live_mode else []
 
             # Stage 2: Tính toán trọng số danh mục động từ Carver Allocator
             diversified_weights = allocator.compute_diversified_weights(active_symbols, open_positions)
@@ -321,25 +326,36 @@ def main():
                 pip_size = spec.pip_size if spec else 0.0001
                 atr_val = max(sig_ev.atr, 1e-4)
 
-                # 2. Đánh giá tín hiệu Live Tick theo giá thực tế curr_bar.close so với Donchian Bands chuẩn
+                # 2. Đánh giá tín hiệu Live Tick theo giá thực tế curr_bar.close so với Donchian Bands chuẩn & Multi-Path Signal
                 curr_action = SignalAction.NONE
+                curr_channel = SignalChannel.NONE
                 curr_reason = "Price within Donchian 20 bands"
                 if current_pos and current_pos.side != PositionSide.FLAT:
                     if current_pos.side == PositionSide.LONG and curr_bar.close < sig_ev.exit_donchian_low:
                         curr_action = SignalAction.CLOSE_BUY
+                        curr_channel = SignalChannel.DC20_BREAKOUT
                         curr_reason = f"Exit Long: Close ({curr_bar.close:.2f}) < Exit Low ({sig_ev.exit_donchian_low:.2f})"
                     elif current_pos.side == PositionSide.SHORT and curr_bar.close > sig_ev.exit_donchian_high:
                         curr_action = SignalAction.CLOSE_SELL
+                        curr_channel = SignalChannel.DC20_BREAKOUT
                         curr_reason = f"Exit Short: Close ({curr_bar.close:.2f}) > Exit High ({sig_ev.exit_donchian_high:.2f})"
                 elif pos_side == PositionSide.FLAT:
                     if check_entry_freeze(curr_bar.timestamp):
                         curr_reason = f"ENTRY_FREEZE: Pre-Weekend Risk Gate Active (Friday {curr_bar.timestamp.strftime('%H:%M')} >= 18:00 Server Time)"
+                    elif sig_ev.action in (SignalAction.BUY, SignalAction.SELL):
+                        # Tiếp nhận tín hiệu từ Khối Alpha Đa Tầng (CARVER_FC, PULLBACK_MID20, hoặc DC20_BREAKOUT nến đóng)
+                        curr_action = sig_ev.action
+                        curr_channel = getattr(sig_ev, "signal_channel", SignalChannel.NONE)
+                        curr_reason = sig_ev.reason
                     elif reg_ev.is_trading_allowed:
+                        # Kiểm tra bổ sung Live Tick Breakout trên nến đang hình thành
                         if curr_bar.close > sig_ev.entry_donchian_high:
                             curr_action = SignalAction.BUY
+                            curr_channel = SignalChannel.DC20_BREAKOUT
                             curr_reason = f"Donchian Bullish Breakout: Live ({curr_bar.close:.2f}) > High20 ({sig_ev.entry_donchian_high:.2f})"
                         elif curr_bar.close < sig_ev.entry_donchian_low:
                             curr_action = SignalAction.SELL
+                            curr_channel = SignalChannel.DC20_BREAKOUT
                             curr_reason = f"Donchian Bearish Breakout: Live ({curr_bar.close:.2f}) < Low20 ({sig_ev.entry_donchian_low:.2f})"
                     else:
                         curr_reason = f"Vô Vi State: Trading barred by RegimeEngine ({reg_ev.state.value})"
@@ -357,6 +373,7 @@ def main():
                     reason=curr_reason,
                     carver_forecast=sig_ev.carver_forecast,
                     rule_forecasts=sig_ev.rule_forecasts,
+                    signal_channel=curr_channel
                 )
 
                 order_status_str = "FLAT"
@@ -402,14 +419,18 @@ def main():
                         order_status_str = f"[bold yellow]CLOSED ({exit_reason})[/]"
 
                     # 2. Cơ chế Trailing Stop Động Chống Ăn Non (Chandelier ATR Trailing)
-                    # Chỉ kích hoạt khi lợi nhuận đạt tối thiểu >= 1.5 * ATR, giữ khoảng đệm đúng 1.5 * ATR cách giá hiện tại
+                    # Mặc định kích hoạt khi lợi nhuận đạt tối thiểu >= 1.5 * ATR, giữ khoảng đệm đúng 1.5 * ATR cách giá hiện tại
+                    # Khi DAILY_LOCK_MODE kích hoạt (đạt mục tiêu $120/ngày), siết buffer xuống 1.0 * ATR để bảo toàn 75-80% lãi
+                    trail_act_mult = 1.0 if getattr(snapshot, "daily_lock_mode", False) else 1.5
+                    trail_dist_mult = 1.0 if getattr(snapshot, "daily_lock_mode", False) else 1.5
+
                     new_trail_sl = risk_engine.evaluate_trailing_stop(
                         position=current_pos,
                         current_price=curr_bar.close,
                         atr=atr_val,
                         pip_size=pip_size,
-                        activation_atr_mult=1.5,
-                        trailing_dist_atr_mult=1.5
+                        activation_atr_mult=trail_act_mult,
+                        trailing_dist_atr_mult=trail_dist_mult
                     )
                     if new_trail_sl is not None:
                         console.print(f"[bold green]📈 TRAILING STOP ADVANCED ON {sym}:[/] Moving SL {current_pos.stop_loss:.4f} -> {new_trail_sl:.4f}")
@@ -420,33 +441,83 @@ def main():
                 # =============================================================
                 # STAGE 2: CARVER ALLOCATION & CORRELATION RISK FILTER
                 # =============================================================
-                elif regime_ev.is_trading_allowed and signal_ev.action in (SignalAction.BUY, SignalAction.SELL):
+                elif signal_ev.action in (SignalAction.BUY, SignalAction.SELL) and regime_ev.state != RegimeState.NO_TREND:
+                    target_side_str = "BUY" if signal_ev.action == SignalAction.BUY else "SELL"
+                    cand_channel_str = str(getattr(signal_ev, "signal_channel", "MULTI_PATH"))
+
                     if check_entry_freeze(curr_bar.timestamp):
                         order_status_str = f"[bold cyan]LOCKED: ENTRY_FREEZE (Friday >= 18:00)[/]"
+                    elif getattr(snapshot, "daily_lock_mode", False):
+                        order_status_str = f"[bold green]LOCKED: DAILY_PROFIT_TARGET ($120) REACHED[/]"
+                    elif getattr(snapshot, "daily_freeze_mode", False):
+                        order_status_str = f"[bold red]LOCKED: DAILY_FREEZE (-$96) ACTIVE[/]"
                     else:
-                        target_side_str = "BUY" if signal_ev.action == SignalAction.BUY else "SELL"
-
-                    # 1. Kiểm tra hạn mức ngành (Sector Risk Cap)
-                    sec_exceeded, sec_reason = allocator.check_sector_risk_limit(sym, open_positions, max_positions_per_sector=2)
-                    # 2. Kiểm tra xung đột tương quan cao (De-correlation Filter)
-                    corr_conflict, corr_reason = allocator.check_correlation_conflict(sym, target_side_str, open_positions)
-
-                    if sec_exceeded:
-                        order_status_str = f"[dim red]BLOCKED: {sec_reason}[/]"
-                    elif corr_conflict:
-                        order_status_str = f"[dim yellow]BLOCKED: {corr_reason}[/]"
-                    else:
-                        inst_weight = diversified_weights.get(sym, 1.0 / len(active_symbols))
-                        order_ev, _ = risk_engine.evaluate_order(
-                            signal=signal_ev,
-                            current_price=curr_bar.close,
-                            account=snapshot,
-                            open_positions=open_positions,
-                            instrument_weight=inst_weight,
+                        # 0. Kiểm tra Anti-Streak Cooldown (Khóa tạm thời cặp tiền sau 2 lệnh thua liên tiếp)
+                        cd_blocked, cd_reason = risk_engine.check_anti_streak_cooldown(
+                            symbol=sym,
+                            current_time=curr_bar.timestamp,
+                            closed_deals=recent_closed_deals,
+                            max_consecutive_losses=getattr(settings.risk, "anti_streak_max_losses", 2),
+                            lookback_hours=getattr(settings.risk, "anti_streak_lookback_hours", 24.0),
+                            cooldown_hours=getattr(settings.risk, "anti_streak_cooldown_hours", 12.0),
                         )
-                        if order_ev is not None:
-                            triggered_orders.append((sym, order_ev, curr_bar.close, signal_ev.carver_forecast, signal_ev.atr))
-                            order_status_str = f"[bold yellow]SIGNAL: {order_ev.side.value} {order_ev.volume:.2f}L[/]"
+                        # 1. Kiểm tra hạn mức ngành (Sector Risk Cap)
+                        sec_exceeded, sec_reason = allocator.check_sector_risk_limit(sym, open_positions, max_positions_per_sector=2)
+                        # 2. Kiểm tra phơi nhiễm cụm đồng pha USD (USD Cluster Cap <= 2)
+                        usd_exceeded, usd_reason = allocator.check_usd_cluster_cap(
+                            sym, target_side_str, open_positions,
+                            max_usd_positions=settings.risk.max_usd_positions_same_dir
+                        )
+                        # 3. Kiểm tra xung đột tương quan cao (De-correlation Filter)
+                        corr_conflict, corr_reason = allocator.check_correlation_conflict(sym, target_side_str, open_positions)
+
+                        if cd_blocked:
+                            order_status_str = f"[dim magenta]BLOCKED: {cd_reason}[/]"
+                            signal_engines[sym].log_shadow_signal(
+                                sym, curr_bar.timestamp, cand_channel_str, target_side_str,
+                                curr_bar.close, signal_ev.atr, regime_ev.adx, regime_ev.chop,
+                                0.0, signal_ev.carver_forecast, "ASSET_COOLDOWN", cd_reason
+                            )
+                        elif sec_exceeded:
+                            order_status_str = f"[dim red]BLOCKED: {sec_reason}[/]"
+                            signal_engines[sym].log_shadow_signal(
+                                sym, curr_bar.timestamp, cand_channel_str, target_side_str,
+                                curr_bar.close, signal_ev.atr, regime_ev.adx, regime_ev.chop,
+                                0.0, signal_ev.carver_forecast, "SECTOR_CAP", sec_reason
+                            )
+                        elif usd_exceeded:
+                            order_status_str = f"[dim yellow]BLOCKED: {usd_reason}[/]"
+                            signal_engines[sym].log_shadow_signal(
+                                sym, curr_bar.timestamp, cand_channel_str, target_side_str,
+                                curr_bar.close, signal_ev.atr, regime_ev.adx, regime_ev.chop,
+                                0.0, signal_ev.carver_forecast, "USD_CLUSTER_CAP", usd_reason
+                            )
+                        elif corr_conflict:
+                            order_status_str = f"[dim yellow]BLOCKED: {corr_reason}[/]"
+                            signal_engines[sym].log_shadow_signal(
+                                sym, curr_bar.timestamp, cand_channel_str, target_side_str,
+                                curr_bar.close, signal_ev.atr, regime_ev.adx, regime_ev.chop,
+                                0.0, signal_ev.carver_forecast, "CORRELATION_FILTER", corr_reason
+                            )
+                        else:
+                            inst_weight = diversified_weights.get(sym, 1.0 / len(active_symbols))
+                            order_ev, risk_reason = risk_engine.evaluate_order(
+                                signal=signal_ev,
+                                current_price=curr_bar.close,
+                                account=snapshot,
+                                open_positions=open_positions,
+                                instrument_weight=inst_weight,
+                            )
+                            if order_ev is not None:
+                                triggered_orders.append((sym, order_ev, curr_bar.close, signal_ev.carver_forecast, signal_ev.atr))
+                                order_status_str = f"[bold yellow]SIGNAL: {order_ev.side.value} {order_ev.volume:.2f}L[/]"
+                            elif risk_reason:
+                                order_status_str = f"[dim red]BLOCKED: {risk_reason}[/]"
+                                signal_engines[sym].log_shadow_signal(
+                                    sym, curr_bar.timestamp, cand_channel_str, target_side_str,
+                                    curr_bar.close, signal_ev.atr, regime_ev.adx, regime_ev.chop,
+                                    0.0, signal_ev.carver_forecast, "RISK_ENGINE", str(risk_reason)
+                                )
 
                 regime_badge = (
                     f"[green]{regime_ev.state.value}[/]"

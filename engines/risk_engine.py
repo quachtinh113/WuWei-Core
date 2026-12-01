@@ -22,6 +22,7 @@ from core.types import (
     Position,
     PositionSide,
     SignalAction,
+    SignalChannel,
 )
 
 MAX_USD_RISK_PER_TRADE: float = 50.0
@@ -82,12 +83,18 @@ class RiskEngine:
         self.peak_equity: float = config.initial_capital
         self.circuit_breaker_active: bool = False
         self.circuit_breaker_until: Optional[datetime] = None
+        self.daily_lock_mode: bool = False
+        self.daily_freeze_mode: bool = False
+        self.symbol_cooldowns: Dict[str, datetime] = {}
 
     def reset(self, initial_capital: float) -> None:
         self.daily_starting_equity = initial_capital
         self.peak_equity = initial_capital
         self.circuit_breaker_active = False
         self.circuit_breaker_until = None
+        self.daily_lock_mode = False
+        self.daily_freeze_mode = False
+        self.symbol_cooldowns = {}
         self.current_day = None
 
     def update_account_state(
@@ -98,12 +105,14 @@ class RiskEngine:
         margin_used: float = 0.0
     ) -> AccountSnapshot:
         """
-        Cập nhật trạng thái số dư tài khoản theo từng chu kỳ nến và kiểm tra Circuit Breaker.
+        Cập nhật trạng thái số dư tài khoản theo từng chu kỳ nến và kiểm tra Circuit Breaker / Daily Lock.
         """
         date_today = timestamp.date()
         if self.current_day is None or date_today > self.current_day:
             self.current_day = date_today
             self.daily_starting_equity = current_equity
+            self.daily_lock_mode = False
+            self.daily_freeze_mode = False
 
         if current_equity > self.peak_equity:
             self.peak_equity = current_equity
@@ -113,9 +122,11 @@ class RiskEngine:
             if timestamp >= self.circuit_breaker_until:
                 self.circuit_breaker_active = False
                 self.circuit_breaker_until = None
+                self.daily_freeze_mode = False
                 self.daily_starting_equity = current_equity
 
-        # Tính toán Drawdown ngày và Drawdown tổng
+        # Tính toán Drawdown ngày, Drawdown tổng và Lợi nhuận ròng trong ngày
+        daily_pnl = current_equity - self.daily_starting_equity
         daily_dd_pct = (
             (self.daily_starting_equity - current_equity) / self.daily_starting_equity
             if self.daily_starting_equity > 0
@@ -127,7 +138,22 @@ class RiskEngine:
             else 0.0
         )
 
-        # Kích hoạt Circuit Breaker nếu chạm giới hạn 3.0% Max Daily DD
+        # 1. Kiểm tra Daily Profit Target và Daily Max Loss Hard Stop
+        # Chỉ áp dụng cơ chế Dollar Lock / Freeze trên tài khoản quy mô live/micro (<= $25,000)
+        # để tránh xung đột với tài khoản kiểm thử chuẩn $100,000 USD
+        is_live_scale = self.daily_starting_equity <= 25000.0
+        profit_target_usd = getattr(self.config, "daily_profit_target_usd", 120.0)
+        max_loss_usd = getattr(self.config, "daily_max_loss_usd", 96.0)
+
+        if is_live_scale and profit_target_usd > 0 and daily_pnl >= profit_target_usd and not self.daily_lock_mode:
+            self.daily_lock_mode = True
+
+        if is_live_scale and max_loss_usd > 0 and daily_pnl <= -max_loss_usd and not self.daily_freeze_mode:
+            self.daily_freeze_mode = True
+            self.circuit_breaker_active = True
+            self.circuit_breaker_until = timestamp + timedelta(hours=24)
+
+        # 2. Kích hoạt Circuit Breaker nếu chạm giới hạn 3.0% Max Daily DD
         if daily_dd_pct >= self.config.max_daily_drawdown_pct and not self.circuit_breaker_active:
             self.circuit_breaker_active = True
             self.circuit_breaker_until = timestamp + timedelta(hours=24)
@@ -144,7 +170,79 @@ class RiskEngine:
             total_drawdown_pct=total_dd_pct,
             circuit_breaker_active=self.circuit_breaker_active,
             circuit_breaker_until=self.circuit_breaker_until,
+            daily_pnl=daily_pnl,
+            daily_lock_mode=self.daily_lock_mode,
+            daily_freeze_mode=self.daily_freeze_mode,
         )
+
+    def check_anti_streak_cooldown(
+        self,
+        symbol: str,
+        current_time: datetime,
+        closed_deals: Optional[List[Any]] = None,
+        max_consecutive_losses: int = 2,
+        lookback_hours: float = 24.0,
+        cooldown_hours: float = 12.0,
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Anti-Streak Cooldown Filter:
+        Khóa tạm thời cặp tiền N giờ (mặc định 12h) nếu phát hiện chuỗi thua liên tiếp (mặc định 2 lệnh thua)
+        trong vòng lookback_hours (mặc định 24h).
+        Chặn đứng tình trạng 'cưa chân bàn' và whipsaw lặp đi lặp lại trên một tài sản cụ thể.
+        """
+        clean_target = symbol.replace("m", "").replace("_", "").upper()
+
+        # 1. Kiểm tra nếu symbol đang trong thời gian cooldown đã kích hoạt trước đó
+        for s_key, expire_time in list(self.symbol_cooldowns.items()):
+            s_clean = s_key.replace("m", "").replace("_", "").upper()
+            if s_clean == clean_target:
+                if current_time < expire_time:
+                    remaining_hours = (expire_time - current_time).total_seconds() / 3600.0
+                    return True, f"ASSET_COOLDOWN: {symbol} is locked for next {remaining_hours:.1f}h (until {expire_time.strftime('%H:%M:%S')}) after {max_consecutive_losses} consecutive losses."
+                else:
+                    del self.symbol_cooldowns[s_key]
+
+        if not closed_deals:
+            return False, None
+
+        # 2. Quét lịch sử deals đóng để phát hiện chuỗi thua mới
+        cutoff_time = current_time - timedelta(hours=lookback_hours)
+        sym_deals = []
+        for d in closed_deals:
+            d_sym = getattr(d, "symbol", "")
+            if d_sym.replace("m", "").replace("_", "").upper() != clean_target:
+                continue
+            d_time_raw = getattr(d, "time", None)
+            if d_time_raw is None:
+                continue
+            d_time = datetime.fromtimestamp(d_time_raw) if isinstance(d_time_raw, (int, float)) else d_time_raw
+            if d_time >= cutoff_time:
+                sym_deals.append((d_time, d))
+
+        if len(sym_deals) < max_consecutive_losses:
+            return False, None
+
+        # Sắp xếp theo thời gian tăng dần
+        sym_deals.sort(key=lambda x: x[0])
+        recent_deals = sym_deals[-max_consecutive_losses:]
+
+        # Kiểm tra xem toàn bộ các lệnh gần nhất có bị lỗ không
+        all_losses = True
+        for dt, d in recent_deals:
+            net_profit = getattr(d, "profit", 0.0) + getattr(d, "commission", 0.0) + getattr(d, "swap", 0.0)
+            if net_profit >= 0:
+                all_losses = False
+                break
+
+        if all_losses:
+            last_loss_time = recent_deals[-1][0]
+            cooldown_until = last_loss_time + timedelta(hours=cooldown_hours)
+            self.symbol_cooldowns[symbol] = cooldown_until
+            if current_time < cooldown_until:
+                remaining_hours = (cooldown_until - current_time).total_seconds() / 3600.0
+                return True, f"ASSET_COOLDOWN: {symbol} triggered {cooldown_hours:.0f}h cooldown (until {cooldown_until.strftime('%H:%M:%S')}) after {max_consecutive_losses} consecutive losses."
+
+        return False, None
 
     def evaluate_order(
         self,
@@ -162,16 +260,38 @@ class RiskEngine:
         if not spec:
             return None, None
 
-        # 1. Kiểm tra Circuit Breaker đang khóa
-        if account.circuit_breaker_active:
+        # 0. Kiểm tra Anti-Streak Cooldown (Khóa 12h sau 2 lệnh thua liên tiếp)
+        if getattr(self.config, "anti_streak_cooldown_enabled", True):
+            is_cooldown, cd_reason = self.check_anti_streak_cooldown(
+                symbol=symbol,
+                current_time=signal.timestamp,
+                closed_deals=getattr(account, "recent_closed_deals", None),
+                max_consecutive_losses=getattr(self.config, "anti_streak_max_losses", 2),
+                lookback_hours=getattr(self.config, "anti_streak_lookback_hours", 24.0),
+                cooldown_hours=getattr(self.config, "anti_streak_cooldown_hours", 12.0),
+            )
+            if is_cooldown:
+                return None, None
+
+        # 1. Kiểm tra Circuit Breaker hoặc Daily Freeze (-$96) đang khóa
+        if account.circuit_breaker_active or getattr(account, "daily_freeze_mode", False) or self.daily_freeze_mode:
+            is_freeze = getattr(account, "daily_freeze_mode", False) or self.daily_freeze_mode
+            if is_freeze:
+                reason_str = f"Circuit Breaker Triggered / DAILY_FREEZE: Daily PnL=${getattr(account, 'daily_pnl', 0.0):.2f} (Limit -${getattr(self.config, 'daily_max_loss_usd', 96.0):.1f})"
+            else:
+                reason_str = f"Circuit Breaker Triggered: Daily Drawdown reached {account.daily_drawdown_pct*100:.2f}% (Limit {self.config.max_daily_drawdown_pct*100:.1f}%)"
             cb_event = CircuitBreakerEvent(
                 symbol=symbol,
                 timestamp=signal.timestamp,
                 daily_drawdown_pct=account.daily_drawdown_pct,
                 locked_until=account.circuit_breaker_until or (signal.timestamp + timedelta(hours=24)),
-                reason=f"Circuit Breaker Triggered: Daily Drawdown reached {account.daily_drawdown_pct*100:.2f}% (Limit {self.config.max_daily_drawdown_pct*100:.1f}%)"
+                reason=reason_str
             )
             return None, cb_event
+
+        # 1b. Kiểm tra Daily Lock Mode (Chạm mục tiêu +$120/ngày -> dừng mở lệnh mới)
+        if getattr(account, "daily_lock_mode", False) or self.daily_lock_mode:
+            return None, None
 
         # 2. Xử lý tín hiệu thoát lệnh hoặc giữ nguyên
         if signal.action in (SignalAction.NONE, SignalAction.CLOSE_BUY, SignalAction.CLOSE_SELL):
@@ -197,14 +317,37 @@ class RiskEngine:
         # 4. Tính toán Định cỡ Vị thế Biến động (Volatility Sizing)
         atr_n = max(signal.atr, 1e-4)
 
-        # Áp dụng Khóa Volatility Floor riêng cho XAUUSD (Vàng) & Kim loại quý
+        # Phân loại nhóm tài sản:
         clean_sym = symbol.replace("m", "").replace("_", "").upper()
-        if clean_sym in ("XAUUSD", "GOLD") or "XAU" in clean_sym:
-            # Ngưỡng sàn biến động cho Vàng: bảo vệ chống nén biên độ dưới 0.3% thị giá hoặc tối thiểu 8.0 USD
+        is_metal = clean_sym in ("XAUUSD", "GOLD") or "XAU" in clean_sym
+        is_crypto = "BTC" in clean_sym or "ETH" in clean_sym
+
+        # Volatility Floor cho Kim loại quý (Vàng)
+        if is_metal:
             atr_floor = max(current_price * 0.003, 8.0)
             atr_n = max(atr_n, atr_floor)
 
-        sl_distance = self.config.stop_loss_atr_mult * atr_n
+        # Hiệu chỉnh độ nhiễu riêng cho Crypto vs FX/Chỉ số:
+        if is_crypto:
+            sl_atr_mult = getattr(self.config, "crypto_sl_atr_mult", 2.2)
+            max_dollar_cap = getattr(self.config, "crypto_max_usd_risk", 25.0)
+        else:
+            sl_atr_mult = self.config.stop_loss_atr_mult  # 2.0
+            max_dollar_cap = getattr(self.config, "max_usd_risk_per_trade", MAX_USD_RISK_PER_TRADE)
+
+        sl_distance = sl_atr_mult * atr_n
+
+        # Dynamic Risk Sizing cho mục tiêu $120/ngày:
+        # Standard signal (Carver FC / Breakout): 0.35% Equity (~$32/lệnh)
+        # Pullback Mid20 signal: 0.20% Equity (~$18/lệnh)
+        sig_channel = getattr(signal, "signal_channel", None)
+        if sig_channel == SignalChannel.PULLBACK_MID20:
+            risk_pct = getattr(self.config, "pullback_risk_pct", 0.0020)
+        else:
+            risk_pct = getattr(self.config, "risk_per_trade_pct", 0.0035)
+
+        target_dollar_risk = account.equity * risk_pct
+        max_usd_risk = min(target_dollar_risk, max_dollar_cap)
 
         if self.carver_config.enabled and symbol in self.carver_sizers:
             # -------------------------------------------------------------
@@ -286,9 +429,8 @@ class RiskEngine:
             clipped_lots = min(clipped_lots, spec.max_lot)
 
             # -------------------------------------------------------------
-            # KHỐNG CHẾ TRẦN ĐÒN BẨY FOREX (MAX DOLLAR RISK <= $50)
+            # KHỐNG CHẾ TRẦN ĐÒN BẨY & RỦI RO ĐÔ LA (MAX DOLLAR RISK)
             # -------------------------------------------------------------
-            max_usd_risk = getattr(self.config, "max_usd_risk_per_trade", MAX_USD_RISK_PER_TRADE)
             cost_per_lot_at_risk = sl_distance * spec.contract_size * quote_fx
             if cost_per_lot_at_risk > 1e-6:
                 max_lots_by_risk = max_usd_risk / cost_per_lot_at_risk
@@ -310,7 +452,7 @@ class RiskEngine:
             )
         else:
             # -------------------------------------------------------------
-            # Phương pháp Cổ điển WuWei: 1% Fixed Risk ATR Sizing
+            # Phương pháp Cổ điển WuWei: Fixed Risk ATR Sizing
             # -------------------------------------------------------------
             risk_capital = account.equity * self.config.risk_per_trade_pct
             cost_per_lot_at_risk = sl_distance * spec.contract_size

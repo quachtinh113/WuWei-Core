@@ -30,6 +30,14 @@ class SignalAction(str, Enum):
     CLOSE_SELL = "CLOSE_SELL"
 
 
+class SignalChannel(str, Enum):
+    """Kênh phát sinh tín hiệu của Khối Alpha Đa Tầng"""
+    NONE = "NONE"
+    DC20_BREAKOUT = "DC20_BREAKOUT"      # Phá vỡ đỉnh/đáy 20 nến Donchian (Kênh chuẩn)
+    CARVER_FC = "CARVER_FC"              # Xung lượng dự báo đa chu kỳ Carver (|Forecast| >= 8.0)
+    PULLBACK_MID20 = "PULLBACK_MID20"    # Nhịp hồi kiểm định đường giữa Donchian Midline
+
+
 class OrderType(str, Enum):
     MARKET = "MARKET"
     STOP = "STOP"
@@ -146,3 +154,6 @@ class AccountSnapshot:
     total_drawdown_pct: float
     circuit_breaker_active: bool = False
     circuit_breaker_until: Optional[datetime] = None
+    daily_pnl: float = 0.0
+    daily_lock_mode: bool = False
+    daily_freeze_mode: bool = False

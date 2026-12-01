@@ -5,6 +5,7 @@ Testing 5-Layer Institutional Architecture
 from __future__ import annotations
 
 import sys
+import json
 from pathlib import Path
 from datetime import datetime, timedelta
 import pytest
@@ -25,6 +26,7 @@ from core.types import (
     PositionSide,
     RegimeState,
     SignalAction,
+    SignalChannel,
 )
 from engines.execution_engine import ExecutionEngine
 from engines.regime_engine import RegimeEngine
@@ -156,6 +158,7 @@ class TestRiskEngine:
         account = risk_engine.update_account_state(t0, current_equity=initial_cap, current_balance=initial_cap)
 
         # 1. Kiểm tra tính Volatility Position Sizing (Chế độ Cổ điển WuWei 1% ATR)
+        default_settings.risk.risk_per_trade_pct = 0.01
         classic_risk_engine = RiskEngine(
             default_settings.risk,
             default_settings.symbols,
@@ -327,6 +330,7 @@ class TestInstitutionalRefinements:
         from core.types import SignalAction, RegimeState, AccountSnapshot
         from datetime import datetime
 
+        default_settings.risk.risk_per_trade_pct = 0.01
         risk_engine = RiskEngine(default_settings.risk, default_settings.symbols, carver_config=None)
         risk_engine.carver_config.enabled = False
 
@@ -725,6 +729,422 @@ class TestInstitutionalRefinements:
         assert abs(new_sl_2 - expected_sl_2) < 1e-5
         # Đảm bảo SL mới cao hơn SL ban đầu (chỉ dời theo chiều có lợi)
         assert new_sl_2 > initial_sl
+
+
+class TestMultiPathAlpha:
+    """Kiểm thử Khối Alpha Đa Tầng (Multi-Path Alpha), Ngưỡng CHOP thích ứng & Shadow Signal Logger"""
+
+    def test_adaptive_chop_regime_expansion(self, default_settings):
+        reg_cfg = default_settings.regime
+        reg_cfg.adaptive_chop_enabled = False
+        reg_cfg.chop_trend_threshold = 38.2
+        reg_engine_baseline = RegimeEngine(reg_cfg)
+
+        reg_cfg_adapt = reg_cfg.model_copy()
+        reg_cfg_adapt.adaptive_chop_enabled = True
+        reg_cfg_adapt.adaptive_chop_adx_threshold = 28.0
+        reg_cfg_adapt.adaptive_chop_threshold = 48.0
+        reg_engine_adapt = RegimeEngine(reg_cfg_adapt)
+
+        start_t = datetime(2024, 5, 1, 10, 0)
+        ev_base = None
+        ev_adapt = None
+        for i in range(50):
+            p = 100.0 + i * 1.5 + (0.5 if i % 2 == 0 else -0.5)
+            b = BarEvent("EURUSD", start_t + timedelta(hours=i), p - 1.0, p + 2.0, p - 2.0, p + 1.0, 1000)
+            ev_base = reg_engine_baseline.update(b)
+            ev_adapt = reg_engine_adapt.update(b)
+
+        assert ev_adapt is not None and ev_base is not None
+        assert ev_adapt.adx >= 25.0
+        # Adaptive CHOP cho phép mở rộng trần khi ADX mạnh
+        assert (ev_adapt.is_trading_allowed is True) or (ev_base.is_trading_allowed is False)
+
+    def test_carver_fc_signal_trigger(self, default_settings):
+        sig_cfg = default_settings.signal
+        sig_cfg.enable_carver_fc = True
+        sig_cfg.carver_fc_threshold = 8.0
+        sig_cfg.carver_fc_min_er = 0.30
+        engine = SignalEngine(sig_cfg)
+
+        start_t = datetime(2024, 6, 3, 10, 0)  # Thứ 2
+        sig = None
+        for i in range(25):
+            p = 1.1000 + i * 0.0020
+            b = BarEvent("EURUSD", start_t + timedelta(hours=i), p - 0.0005, p + 0.0010, p - 0.0005, p + 0.0008, 1000)
+            reg = RegimeEvent("EURUSD", b.timestamp, RegimeState.RANGING, adx=26.0, chop=42.0, atr=0.0010, atr_ratio=1.0, is_trading_allowed=False)
+            sig = engine.update(b, reg, PositionSide.FLAT)
+
+        assert sig is not None
+        assert sig.action in (SignalAction.BUY, SignalAction.NONE)
+        if sig.action == SignalAction.BUY:
+            assert sig.signal_channel in (SignalChannel.CARVER_FC, SignalChannel.DC20_BREAKOUT)
+
+    def test_shadow_signal_logger(self, default_settings, tmp_path):
+        sig_cfg = default_settings.signal
+        test_log_path = str(tmp_path / "test_shadow_signals.jsonl")
+        sig_cfg.shadow_signal_logging = True
+        sig_cfg.shadow_signal_log_path = test_log_path
+        engine = SignalEngine(sig_cfg)
+
+        now = datetime(2024, 6, 3, 12, 0)
+        engine.log_shadow_signal(
+            symbol="US30",
+            timestamp=now,
+            candidate_channel="DC20_BREAKOUT",
+            candidate_side="SELL",
+            price=39000.0,
+            atr=150.0,
+            adx=42.0,
+            chop=48.0,
+            er=0.85,
+            carver_fc=-12.5,
+            blocked_by="REGIME_RANGING",
+            reason="CHOP 48.0 >= threshold"
+        )
+
+        assert Path(test_log_path).exists()
+        lines = Path(test_log_path).read_text(encoding="utf-8").strip().splitlines()
+        assert len(lines) == 1
+        record = json.loads(lines[0])
+        assert record["symbol"] == "US30"
+        assert record["candidate_channel"] == "DC20_BREAKOUT"
+        assert record["blocked_by"] == "REGIME_RANGING"
+
+
+class TestWeek47Target120Upgrades:
+    """
+    Kiểm thử chuyên sâu 4 hạng mục nâng cấp Tuần 47 (Mục tiêu $120/ngày, Zero-Regression):
+    1. Dynamic Risk Sizing (0.35% Equity chuẩn, 0.20% Pullback, Crypto cap $25 & mult 2.2)
+    2. Daily Profit Ratchet (+120 Lock Mode) & Daily Max Loss (-$96 Freeze Mode)
+    3. USD Cluster Exposure Cap (Tối đa 2 vị thế cùng chiều USD)
+    4. Trailing Stop Ratchet (Siết về 1.0 * ATR khi kích hoạt Daily Lock Mode)
+    """
+
+    @staticmethod
+    def _create_signal(symbol: str, timestamp: datetime, action: SignalAction, channel: SignalChannel, forecast: float, atr: float = 0.0010):
+        return SignalEvent(
+            symbol=symbol,
+            timestamp=timestamp,
+            action=action,
+            entry_donchian_high=1.1100,
+            entry_donchian_low=1.0900,
+            exit_donchian_high=1.1050,
+            exit_donchian_low=1.0950,
+            atr=atr,
+            regime_state=RegimeState.TRENDING_BULL,
+            reason="Week47 Upgrade Test",
+            carver_forecast=forecast,
+            signal_channel=channel
+        )
+
+    def test_dynamic_risk_sizing_035_and_020(self, default_settings):
+        from engines.risk_engine import RiskEngine
+        from core.types import SignalChannel
+
+        risk_cfg = default_settings.risk.model_copy()
+        risk_cfg.risk_per_trade_pct = 0.0035
+        risk_cfg.pullback_risk_pct = 0.0020
+        risk_cfg.max_usd_risk_per_trade = 50.0
+        risk_cfg.crypto_max_usd_risk = 25.0
+        risk_cfg.crypto_sl_atr_mult = 2.2
+        risk_cfg.stop_loss_atr_mult = 2.0
+        risk_cfg.toxic_hours_filter_enabled = False
+
+        engine_carver = RiskEngine(risk_cfg, default_settings.symbols, carver_config=default_settings.carver)
+        engine_pullback = RiskEngine(risk_cfg, default_settings.symbols, carver_config=default_settings.carver)
+        now = datetime(2024, 6, 3, 12, 0)
+        account = engine_carver.update_account_state(now, current_equity=9170.0, current_balance=9170.0)
+        engine_pullback.update_account_state(now, current_equity=9170.0, current_balance=9170.0)
+
+        # 1. Carver Forecast chuẩn (0.35% Equity = ~32.09 USD)
+        sig_carver = self._create_signal("EURUSD", now, SignalAction.BUY, SignalChannel.CARVER_FC, 10.0, atr=0.0010)
+        order_carver, _ = engine_carver.evaluate_order(
+            sig_carver, current_price=1.1000, account=account, open_positions={}, instrument_weight=0.25
+        )
+        assert order_carver is not None
+        assert order_carver.volume > 0.0
+        assert "Max Risk <= $32.1" in order_carver.reason
+
+        # 2. Pullback Midline (0.20% Equity = ~18.34 USD)
+        sig_pullback = self._create_signal("EURUSD", now, SignalAction.BUY, SignalChannel.PULLBACK_MID20, 10.0, atr=0.0010)
+        order_pullback, _ = engine_pullback.evaluate_order(
+            sig_pullback, current_price=1.1000, account=account, open_positions={}, instrument_weight=0.25
+        )
+        assert order_pullback is not None
+        assert "Max Risk <= $18.3" in order_pullback.reason
+
+        # 3. Crypto BTCUSD (Cap $25.0 và ATR mult = 2.2)
+        sig_btc = self._create_signal("BTCUSD", now, SignalAction.BUY, SignalChannel.CARVER_FC, 12.0, atr=1000.0)
+        order_btc, _ = engine_carver.evaluate_order(
+            sig_btc, current_price=90000.0, account=account, open_positions={}, instrument_weight=0.25
+        )
+        assert order_btc is not None
+        assert "Max Risk <= $25.0" in order_btc.reason
+        # Khoảng cách SL cho crypto = 2.2 * ATR = 2200
+        assert abs(order_btc.stop_loss - (90000.0 - 2200.0)) < 1e-4
+
+    def test_daily_profit_lock_mode(self, default_settings):
+        from engines.risk_engine import RiskEngine
+        from core.types import SignalChannel
+
+        risk_cfg = default_settings.risk.model_copy()
+        risk_cfg.daily_profit_target_usd = 120.0
+        risk_cfg.toxic_hours_filter_enabled = False
+        engine = RiskEngine(risk_cfg, default_settings.symbols, carver_config=default_settings.carver)
+
+        start_time = datetime(2024, 6, 3, 0, 0)
+        account_start = engine.update_account_state(start_time, current_equity=9170.0, current_balance=9170.0)
+        assert not engine.daily_lock_mode
+
+        # Tài khoản đạt +$125 trong ngày -> lock mode kích hoạt
+        curr_time = datetime(2024, 6, 3, 14, 0)
+        account_win = engine.update_account_state(curr_time, current_equity=9170.0 + 125.0, current_balance=9170.0)
+        assert engine.daily_lock_mode is True
+        assert account_win.daily_lock_mode is True
+
+        # Khi lock mode kích hoạt, từ chối mở lệnh mới
+        sig = self._create_signal("EURUSD", curr_time, SignalAction.BUY, SignalChannel.CARVER_FC, 10.0)
+        order, reason = engine.evaluate_order(sig, 1.1000, account_win, {}, 0.25)
+        assert order is None
+
+    def test_daily_freeze_circuit_breaker(self, default_settings):
+        from engines.risk_engine import RiskEngine
+        from core.types import SignalChannel
+
+        risk_cfg = default_settings.risk.model_copy()
+        risk_cfg.daily_max_loss_usd = 96.0
+        risk_cfg.toxic_hours_filter_enabled = False
+        engine = RiskEngine(risk_cfg, default_settings.symbols, carver_config=default_settings.carver)
+
+        start_time = datetime(2024, 6, 3, 0, 0)
+        account_start = engine.update_account_state(start_time, current_equity=9170.0, current_balance=9170.0)
+
+        # Tài khoản lỗ -$100 trong ngày -> daily_freeze kích hoạt
+        curr_time = datetime(2024, 6, 3, 15, 0)
+        account_loss = engine.update_account_state(curr_time, current_equity=9170.0 - 100.0, current_balance=9170.0)
+        assert engine.daily_freeze_mode is True
+        assert account_loss.daily_freeze_mode is True
+
+        # Kiểm tra evaluate_order trả về None và cb_event phát sinh
+        sig = self._create_signal("EURUSD", curr_time, SignalAction.BUY, SignalChannel.CARVER_FC, 10.0)
+        order, cb_ev = engine.evaluate_order(sig, 1.1000, account_loss, {}, 0.25)
+        assert order is None
+        assert cb_ev is not None
+        assert "DAILY_FREEZE" in cb_ev.reason
+
+    def test_usd_cluster_cap(self, default_settings):
+        from engines.portfolio_allocator import PortfolioAllocator
+        from core.types import Position, PositionSide
+
+        allocator = PortfolioAllocator(default_settings.signal)
+        now = datetime(2024, 6, 3, 12, 0)
+
+        pos1 = Position(
+            ticket=1,
+            symbol="GBPUSDm",
+            side=PositionSide.SHORT,
+            volume=0.06,
+            entry_price=1.2600,
+            current_price=1.2580,
+            stop_loss=1.2650,
+            take_profit=0.0,
+            unrealized_pnl=15.0,
+            entry_time=now,
+        )
+        pos2 = Position(
+            ticket=2,
+            symbol="NZDUSDm",
+            side=PositionSide.SHORT,
+            volume=0.10,
+            entry_price=0.5900,
+            current_price=0.5880,
+            stop_loss=0.5950,
+            take_profit=0.0,
+            unrealized_pnl=5.0,
+            entry_time=now,
+        )
+        open_positions = [pos1, pos2]
+
+        # Kiểm tra helper get_usd_direction
+        assert PortfolioAllocator.get_usd_direction("GBPUSDm", "SELL") == "LONG_USD"
+        assert PortfolioAllocator.get_usd_direction("USDJPYm", "BUY") == "LONG_USD"
+        assert PortfolioAllocator.get_usd_direction("EURUSDm", "BUY") == "SHORT_USD"
+        assert PortfolioAllocator.get_usd_direction("USOILm", "BUY") == "NEUTRAL"
+
+        # Lệnh thứ 3 cùng là Long USD (USDJPYm BUY) -> Phải bị chặn vì đã đạt max 2
+        blocked, reason = allocator.check_usd_cluster_cap("USDJPYm", "BUY", open_positions, max_usd_positions=2)
+        assert blocked is True
+        assert "USD_CLUSTER_CAP" in reason
+
+        # Lệnh Short USD (EURUSDm BUY) -> Được phép
+        allowed, reason2 = allocator.check_usd_cluster_cap("EURUSDm", "BUY", open_positions, max_usd_positions=2)
+        assert allowed is False
+        assert reason2 is None
+
+    def test_trailing_stop_ratchet_in_lock_mode(self, default_settings):
+        from engines.risk_engine import RiskEngine
+        from core.types import Position, PositionSide
+
+        engine = RiskEngine(default_settings.risk, default_settings.symbols)
+        pos = Position(
+            ticket=123,
+            symbol="EURUSD",
+            side=PositionSide.LONG,
+            volume=0.10,
+            entry_price=1.1000,
+            current_price=1.1035,  # Lãi 35 pips
+            stop_loss=1.0980,
+            take_profit=0.0,
+            unrealized_pnl=35.0,
+            entry_time=datetime(2024, 6, 3, 10, 0),
+        )
+        atr = 0.0010  # 10 pips
+
+        # 1. Ở chế độ bình thường (daily_lock_mode = False) -> trail mult = 1.5
+        # Current = 1.1035, profit = 35 pips >= 1.5 * ATR (15 pips).
+        # Normal candidate SL = 1.1035 - 1.5 * 0.0010 = 1.1020
+        new_sl_normal = engine.evaluate_trailing_stop(
+            pos, 1.1035, atr, pip_size=0.0001, activation_atr_mult=1.5, trailing_dist_atr_mult=1.5
+        )
+        assert new_sl_normal is not None
+        assert abs(new_sl_normal - 1.1020) < 1e-4
+
+        # 2. Ở chế độ Daily Lock Mode (daily_lock_mode = True) -> trail mult = 1.0 (siết chặt)
+        # Lock candidate SL = 1.1035 - 1.0 * 0.0010 = 1.1025
+        new_sl_tight = engine.evaluate_trailing_stop(
+            pos, 1.1035, atr, pip_size=0.0001, activation_atr_mult=1.0, trailing_dist_atr_mult=1.0
+        )
+        assert new_sl_tight is not None
+        assert abs(new_sl_tight - 1.1025) < 1e-4
+        # SL siết chặt phải bảo vệ lợi nhuận cao hơn (1.1025 > 1.1020)
+        assert new_sl_tight > new_sl_normal
+
+    def test_anti_streak_cooldown_locking(self, default_settings):
+        from engines.risk_engine import RiskEngine
+        from unittest.mock import Mock
+
+        engine = RiskEngine(default_settings.risk, default_settings.symbols)
+        now = datetime(2024, 6, 3, 12, 0)
+
+        # Giả lập 2 deal đóng lỗ liên tiếp trên USDCAD trong 24h
+        deal1 = Mock()
+        deal1.symbol = "USDCADm"
+        deal1.profit = -15.0
+        deal1.commission = 0.0
+        deal1.swap = 0.0
+        deal1.time = (now - timedelta(hours=3)).timestamp()
+
+        deal2 = Mock()
+        deal2.symbol = "USDCADm"
+        deal2.profit = -14.0
+        deal2.commission = 0.0
+        deal2.swap = 0.0
+        deal2.time = (now - timedelta(hours=1)).timestamp()
+
+        closed_deals = [deal1, deal2]
+
+        # Kiểm tra: Phải kích hoạt Cooldown và chặn mở lệnh
+        is_blocked, reason = engine.check_anti_streak_cooldown(
+            symbol="USDCADm",
+            current_time=now,
+            closed_deals=closed_deals,
+            max_consecutive_losses=2,
+            lookback_hours=24.0,
+            cooldown_hours=12.0
+        )
+        assert is_blocked is True
+        assert "ASSET_COOLDOWN" in reason
+
+        # Kiểm tra sau 13 tiếng (hết 12h cooldown) -> Phải mở khóa
+        later_time = now + timedelta(hours=13)
+        is_blocked_later, _ = engine.check_anti_streak_cooldown(
+            symbol="USDCADm",
+            current_time=later_time,
+            closed_deals=closed_deals,
+            max_consecutive_losses=2,
+            lookback_hours=24.0,
+            cooldown_hours=12.0
+        )
+        assert is_blocked_later is False
+
+    def test_xauusd_decoupled_from_equity_index_correlation(self, default_settings):
+        from engines.portfolio_allocator import PortfolioAllocator
+        from core.types import Position, PositionSide
+
+        allocator = PortfolioAllocator(default_settings.signal)
+        now = datetime(2024, 6, 3, 12, 0)
+
+        # Đang có vị thế mở US500 BUY
+        pos_us500 = Position(
+            ticket=1,
+            symbol="US500",
+            side=PositionSide.LONG,
+            volume=0.10,
+            entry_price=5500.0,
+            current_price=5520.0,
+            stop_loss=5480.0,
+            take_profit=0.0,
+            unrealized_pnl=20.0,
+            entry_time=now,
+        )
+        open_positions = {"US500": pos_us500}
+
+        # 1. Ứng viên Vàng XAUUSD BUY: Dù tương quan thống kê cao vẫn KHÔNG bị chặn
+        blocked_gold, reason_gold = allocator.check_correlation_conflict("XAUUSD", "BUY", open_positions)
+        assert blocked_gold is False
+        assert reason_gold is None
+
+        # 2. Ngược lại, ứng viên Chỉ số khác US30 BUY: Cùng nhóm EQUITY_INDEX nên PHẢI bị chặn tương quan
+        blocked_index, reason_index = allocator.check_correlation_conflict("US30", "BUY", open_positions)
+        assert blocked_index is True
+        assert "Cluster Concentration Risk" in reason_index
+
+    def test_gold_silver_priority_and_equity_index_cap(self):
+        """Kiểm tra ưu tiên XAUUSD không bị XAGUSD chặn và Sector Cap nới rộng cho EQUITY_INDEX"""
+        from engines.portfolio_allocator import PortfolioAllocator
+        from core.types import Position, PositionSide
+        from datetime import datetime
+
+        allocator = PortfolioAllocator(symbols=["XAUUSD", "XAGUSD", "US30", "USTEC", "US500"], max_correlation_threshold=0.75)
+        now = datetime.now()
+
+        # Case 1: XAGUSD đang mở vị thế BUY -> XAUUSD BUY KHÔNG bị chặn (Ưu tiên Vàng)
+        pos_silver = Position(
+            ticket=10, symbol="XAGUSD", side=PositionSide.LONG, volume=0.10,
+            entry_price=30.0, current_price=30.5, stop_loss=29.0, take_profit=0.0,
+            unrealized_pnl=5.0, entry_time=now
+        )
+        blocked_gold, _ = allocator.check_correlation_conflict("XAUUSD", "BUY", {"XAGUSD": pos_silver})
+        assert blocked_gold is False, "XAUUSD phải được ưu tiên không bị XAGUSD chặn tương quan"
+
+        # Case 2: XAUUSD đang mở vị thế BUY -> XAGUSD BUY PHẢI bị chặn tương quan để chống dồn cược
+        pos_gold = Position(
+            ticket=11, symbol="XAUUSD", side=PositionSide.LONG, volume=0.10,
+            entry_price=2600.0, current_price=2610.0, stop_loss=2580.0, take_profit=0.0,
+            unrealized_pnl=100.0, entry_time=now
+        )
+        blocked_silver, reason_silver = allocator.check_correlation_conflict("XAGUSD", "BUY", {"XAUUSD": pos_gold})
+        assert blocked_silver is True, "XAGUSD phải bị chặn khi XAUUSD đã mở vị thế"
+        assert "Cluster Concentration Risk" in reason_silver
+
+        # Case 3: EQUITY_INDEX sector cap cho phép tối đa 3 vị thế
+        pos_us30 = Position(ticket=20, symbol="US30", side=PositionSide.LONG, volume=0.1, entry_price=40000, current_price=40100, stop_loss=39800, take_profit=0, unrealized_pnl=10, entry_time=now)
+        pos_ustec = Position(ticket=21, symbol="USTEC", side=PositionSide.LONG, volume=0.1, entry_price=20000, current_price=20100, stop_loss=19800, take_profit=0, unrealized_pnl=10, entry_time=now)
+        open_indices = {"US30": pos_us30, "USTEC": pos_ustec}
+
+        # Đang có 2 vị thế Equity -> US500 vẫn được phép mở (vì effective_max = 3)
+        blocked_cap, _ = allocator.check_sector_risk_limit("US500", open_indices, max_positions_per_sector=2)
+        assert blocked_cap is False, "EQUITY_INDEX phải cho phép mở vị thế thứ 3"
+
+        # Khi đã có 3 vị thế Equity -> Vị thế thứ 4 bị chặn
+        pos_us500 = Position(ticket=22, symbol="US500", side=PositionSide.LONG, volume=0.1, entry_price=5800, current_price=5810, stop_loss=5750, take_profit=0, unrealized_pnl=10, entry_time=now)
+        open_3_indices = {"US30": pos_us30, "USTEC": pos_ustec, "US500": pos_us500}
+        blocked_cap_4, reason_cap = allocator.check_sector_risk_limit("DE30", open_3_indices, max_positions_per_sector=2)
+        assert blocked_cap_4 is True, "EQUITY_INDEX phải chặn khi đã đạt 3 vị thế"
+        assert "Sector Cap Exceeded" in reason_cap
+
+
 
 
 

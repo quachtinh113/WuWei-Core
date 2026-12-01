@@ -160,8 +160,27 @@ class PortfolioAllocator:
         Nếu một cặp có tương quan >= max_corr đang mở cùng chiều -> Từ chối để chống dồn rủi ro.
         Nếu có tương quan <= -max_corr đang mở ngược chiều -> Cùng bản chất dồn cược, từ chối.
         """
-        for sym, pos in open_positions.items():
+        pos_items = open_positions.items() if isinstance(open_positions, dict) else [(p.symbol, p) for p in open_positions]
+        for sym, pos in pos_items:
             if sym == candidate_symbol or pos.side == PositionSide.FLAT:
+                continue
+
+            clean_cand = candidate_symbol.replace("m", "").replace("_", "").upper()
+            clean_sym = sym.replace("m", "").replace("_", "").upper()
+            sec_cand = SECTOR_MAP.get(candidate_symbol, SECTOR_MAP.get(clean_cand, "OTHER"))
+            sec_open = SECTOR_MAP.get(sym, SECTOR_MAP.get(clean_sym, "OTHER"))
+
+            # Ngoại lệ định lượng: Tách riêng Kim loại quý (XAUUSD, XAGUSD) khỏi nhóm Chỉ số (EQUITY_INDEX)
+            # Tránh tương quan thống kê ngắn hạn (spurious correlation) chặn đứng tín hiệu phòng hộ vĩ mô của Vàng
+            is_metal = (sec_cand == "METALS" or sec_open == "METALS" or
+                        clean_cand in ("XAUUSD", "GOLD", "XAGUSD") or clean_sym in ("XAUUSD", "GOLD", "XAGUSD"))
+            is_index = (sec_cand == "EQUITY_INDEX" or sec_open == "EQUITY_INDEX" or
+                        any(k in clean_cand or k in clean_sym for k in ("US30", "US500", "USTEC", "DE30")))
+            if is_metal and is_index:
+                continue
+
+            # Ngoại lệ định lượng ưu tiên: XAUUSD (Vàng) là tài sản xu hướng hàng đầu - Không để XAGUSD (Bạc) phong tỏa Vàng
+            if clean_cand in ("XAUUSD", "GOLD") and clean_sym in ("XAGUSD", "SILVER"):
                 continue
 
             pos_side_str = "BUY" if pos.side == PositionSide.LONG else "SELL"
@@ -183,6 +202,62 @@ class PortfolioAllocator:
 
         return False, None
 
+    @staticmethod
+    def get_usd_direction(symbol: str, side: str) -> str:
+        """
+        Xác định hướng phơi nhiễm ròng USD của vị thế FX:
+        - Cặp có USD làm đồng yết giá (Base): USDJPY, USDCAD, USDCHF
+            + BUY: LONG_USD | SELL: SHORT_USD
+        - Cặp có USD làm đồng định giá (Quote): EURUSD, GBPUSD, AUDUSD, NZDUSD
+            + BUY: SHORT_USD | SELL: LONG_USD
+        - Cặp chéo hoặc phi FX: NEUTRAL
+        """
+        clean = symbol.replace("m", "").replace("_", "").upper()
+        norm_side = side.upper()
+        if clean.startswith("USD"):
+            return "LONG_USD" if norm_side in ("BUY", "LONG") else "SHORT_USD"
+        elif clean.endswith("USD"):
+            # Lưu ý chỉ áp dụng cho nhóm FX, không tính Crypto/Vàng vào rổ FX USD
+            if any(clean.startswith(fx_p) for fx_p in ("EUR", "GBP", "AUD", "NZD", "CAD", "CHF")):
+                return "SHORT_USD" if norm_side in ("BUY", "LONG") else "LONG_USD"
+        return "NEUTRAL"
+
+    def check_usd_cluster_cap(
+        self,
+        candidate_symbol: str,
+        candidate_side: str,
+        open_positions: Dict[str, Position],
+        max_usd_positions: int = 2
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Kiểm soát phơi nhiễm đồng pha USD (USD Cluster Exposure Cap):
+        Không cho phép mở quá max_usd_positions (mặc định 2) vị thế FX cùng chiều USD.
+        """
+        target_dir = self.get_usd_direction(candidate_symbol, candidate_side)
+        if target_dir == "NEUTRAL":
+            return False, None
+
+        same_dir_count = 0
+        matching_symbols = []
+        pos_items = open_positions.items() if isinstance(open_positions, dict) else [(p.symbol, p) for p in open_positions]
+        for sym, pos in pos_items:
+            if sym == candidate_symbol or pos.side == PositionSide.FLAT:
+                continue
+            pos_side_str = "BUY" if pos.side == PositionSide.LONG else "SELL"
+            pos_dir = self.get_usd_direction(sym, pos_side_str)
+            if pos_dir == target_dir:
+                same_dir_count += 1
+                matching_symbols.append(f"{sym} ({pos_side_str})")
+
+        if same_dir_count >= max_usd_positions:
+            return True, (
+                f"USD_CLUSTER_CAP: Already {same_dir_count} active FX positions with {target_dir} "
+                f"[{', '.join(matching_symbols)}] (Max allowed: {max_usd_positions}). "
+                f"Candidate: {candidate_symbol} ({candidate_side})"
+            )
+
+        return False, None
+
     def check_sector_risk_limit(
         self,
         candidate_symbol: str,
@@ -196,10 +271,12 @@ class PortfolioAllocator:
             if p.side != PositionSide.FLAT and SECTOR_MAP.get(s) == target_sector
         )
 
-        if current_sector_count >= max_positions_per_sector:
+        # Cho phép EQUITY_INDEX tối đa 3 vị thế để khai phóng đồng pha US30, USTEC, US50
+        effective_max = 3 if target_sector == "EQUITY_INDEX" else max_positions_per_sector
+        if current_sector_count >= effective_max:
             return True, (
                 f"Sector Cap Exceeded: {target_sector} already has {current_sector_count} "
-                f"active positions (Max: {max_positions_per_sector})"
+                f"active positions (Max: {effective_max})"
             )
 
         return False, None

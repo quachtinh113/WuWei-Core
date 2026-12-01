@@ -206,7 +206,15 @@ class RegimeEngine:
             return RegimeState.RANGING, False
 
         # 3. Kiểm tra điều kiện Trend bùng nổ
-        if adx >= target_adx and chop < self.config.chop_trend_threshold:
+        chop_thresh = self.config.chop_trend_threshold
+        if getattr(self.config, "adaptive_chop_enabled", False):
+            # Ngưỡng thích ứng an toàn: nới lỏng CHOP khi ADX thể hiện xung lượng xu hướng mạnh
+            if adx >= getattr(self.config, "adaptive_chop_strong_adx", 35.0):
+                chop_thresh = getattr(self.config, "adaptive_chop_strong_threshold", 52.0)
+            elif adx >= getattr(self.config, "adaptive_chop_adx_threshold", 28.0):
+                chop_thresh = getattr(self.config, "adaptive_chop_threshold", 48.0)
+
+        if adx >= target_adx and chop < chop_thresh:
             # Xác định hướng xu hướng qua vị thế giá so với vùng trung bình 20 nến
             if len(self.bars) >= 20:
                 sma_mid = float(np.mean([b.close for b in list(self.bars)[-20:]]))

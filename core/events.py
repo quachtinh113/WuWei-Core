@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Optional
-from core.types import OrderSide, OrderType, PositionSide, RegimeState, SignalAction
+from core.types import OrderSide, OrderType, PositionSide, RegimeState, SignalAction, SignalChannel
 
 
 class EventType(str, Enum):
@@ -98,6 +98,7 @@ class SignalEvent(Event):
     reason: str
     carver_forecast: float = 0.0
     rule_forecasts: Optional[Dict[str, float]] = None
+    signal_channel: SignalChannel = SignalChannel.NONE
 
     def __init__(
         self,
@@ -112,7 +113,8 @@ class SignalEvent(Event):
         regime_state: RegimeState,
         reason: str = "",
         carver_forecast: float = 0.0,
-        rule_forecasts: Optional[Dict[str, float]] = None
+        rule_forecasts: Optional[Dict[str, float]] = None,
+        signal_channel: SignalChannel = SignalChannel.NONE
     ):
         super().__init__(event_type=EventType.SIGNAL, timestamp=timestamp)
         self.symbol = symbol
@@ -126,6 +128,7 @@ class SignalEvent(Event):
         self.reason = reason
         self.carver_forecast = carver_forecast
         self.rule_forecasts = rule_forecasts or {}
+        self.signal_channel = signal_channel
 
 
 @dataclass

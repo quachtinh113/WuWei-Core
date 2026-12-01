@@ -191,6 +191,19 @@ class MT5Connector:
             bars.append(bar)
         return bars
 
+    def get_recent_closed_deals(self, hours: float = 24.0) -> List[Any]:
+        """Lấy danh sách các deals đóng vị thế trong N giờ gần nhất từ MT5 history."""
+        if not self.is_connected:
+            return []
+        try:
+            from_time = datetime.now() - timedelta(hours=hours)
+            deals = mt5.history_deals_get(from_time, datetime.now())
+            if deals is None:
+                return []
+            return [d for d in deals if d.entry == 1]
+        except Exception:
+            return []
+
     def _log_execution_audit(self, message: str) -> None:
         """Ghi nhật ký thực thi chi tiết phục vụ rà soát Execution Drag & Slippage"""
         try:

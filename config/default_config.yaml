@@ -10,6 +10,11 @@ system:
   philosophy: "Thuận theo tự nhiên / Vô vi - Pure Price Action Trend Riding"
   log_level: "INFO"
   structured_logging: true
+  excluded_symbols:
+    - "EURJPY"
+    - "USDCAD"
+    - "USDCHF"
+    - "DE30"
 
 # Đặc tả thông số sản phẩm (Multi-Asset Instrument Specifications - Exness & Carver Universe)
 symbols:
@@ -273,12 +278,15 @@ regime:
 signal:
   entry_channel_period: 20      # Donchian Breakout 20 bars
   exit_channel_period: 10       # Donchian Exit 10 bars ngược chiều
+  enable_reversal_exit: false   # Vô hiệu hóa DC10 Reversal Exit (Bảo vệ lợi nhuận Trailing Stop)
 
 # 3. Tri chỉ - Volatility Targeting & Money Management Engine
 risk:
   initial_capital: 100000.0
-  risk_per_trade_pct: 0.01       # 1.0% rủi ro cho mỗi lệnh
-  max_usd_risk_per_trade: 50.0   # Khống chế rủi ro tối đa $50.0 USD cho mỗi lệnh
+  risk_per_trade_pct: 0.0075      # 0.75% rủi ro cho mỗi lệnh (~$68 USD trên $9,100)
+  max_usd_risk_per_trade: 85.0   # Khống chế rủi ro tối đa $85.0 USD cho mỗi lệnh
+  daily_profit_target_usd: 300.0 # Mở rộng trần chốt lãi ngày lên $300 (hướng tới mục tiêu $630/tuần)
+  daily_max_loss_usd: 180.0      # Ngưỡng ngắt mạch ngày $180 (~2.0% vốn)
   atr_period: 20                 # Đơn vị biến động N = ATR(20)
   stop_loss_atr_mult: 2.0        # Hard Stop Loss = Entry ± 2.0 * N
   max_daily_drawdown_pct: 0.03   # Circuit Breaker: 3.0% Max Daily Drawdown
@@ -287,6 +295,11 @@ risk:
   allow_dca: false               # Nghiêm cấm DCA nhồi lệnh âm
   allow_martingale: false        # Nghiêm cấm Martingale gấp thếp
   allow_hedge: false             # Nghiêm cấm Hedging đối ứng
+  # Anti-Streak Cooldown Protection (Tuần 48)
+  anti_streak_cooldown_enabled: true
+  anti_streak_max_losses: 2
+  anti_streak_lookback_hours: 24.0
+  anti_streak_cooldown_hours: 12.0
   # Dynamic Stagnation Time-Stop & Pre-Weekend De-risking (Dead Capital Guard)
   time_stop_enabled: true
   time_stop_max_hours: 48
