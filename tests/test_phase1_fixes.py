@@ -362,3 +362,16 @@ def test_fix9_single_instance_lock_blocks_duplicate_magic(tmp_path):
     # After release, second instance can now acquire
     assert lock2.acquire() is True
     lock2.release()
+
+
+# ==============================================================================
+# FIX 10: Exclude XAGUSD in system.excluded_symbols
+# ==============================================================================
+
+def test_fix10_xagusd_excluded_from_active_universe():
+    settings = get_settings()
+    excluded_upper = [s.upper() for s in settings.system.excluded_symbols]
+    assert "XAGUSD" in excluded_upper
+    active = [s for s in settings.symbols.keys() if s.upper() not in excluded_upper]
+    assert "XAGUSD" not in active
+    assert "XAUUSD" in active

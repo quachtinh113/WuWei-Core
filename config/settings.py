@@ -18,7 +18,7 @@ class SystemConfig(BaseModel):
     log_level: str = "INFO"
     structured_logging: bool = True
     excluded_symbols: List[str] = Field(
-        default_factory=lambda: ["EURJPY", "USDCAD", "USDCHF", "DE30"],
+        default_factory=lambda: ["EURJPY", "USDCAD", "USDCHF", "DE30", "XAGUSD"],
         description="Danh sách các cặp tiền/chỉ số bị loại bỏ khỏi danh mục giao dịch live do hiệu suất kém"
     )
 

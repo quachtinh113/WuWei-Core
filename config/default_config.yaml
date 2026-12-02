@@ -15,6 +15,7 @@ system:
     - "USDCAD"
     - "USDCHF"
     - "DE30"
+    - "XAGUSD"
 
 # Đặc tả thông số sản phẩm (Multi-Asset Instrument Specifications - Exness & Carver Universe)
 symbols:
