@@ -337,3 +337,28 @@ def test_fix8_order_comment_and_audit_logging(monkeypatch, tmp_path):
     assert "OldSL=1.09900 -> NewSL=1.10123" in log_text
     assert "[POSITION_CLOSED] Ticket=#12345" in log_text
     assert "Reason=TIME_STOP" in log_text
+
+
+# ==============================================================================
+# FIX 9: Single-instance lockfile prevents 2 bot processes with same magic
+# ==============================================================================
+
+def test_fix9_single_instance_lock_blocks_duplicate_magic(tmp_path):
+    from live_trade import SingleInstanceLock
+
+    lock1 = SingleInstanceLock(magic=260999, lock_dir=tmp_path)
+    lock2 = SingleInstanceLock(magic=260999, lock_dir=tmp_path)
+    lock_other = SingleInstanceLock(magic=261000, lock_dir=tmp_path)
+
+    assert lock1.acquire() is True
+    # Second instance with same magic must be blocked
+    assert lock2.acquire() is False
+    # Different magic acquires independently
+    assert lock_other.acquire() is True
+
+    lock1.release()
+    lock_other.release()
+
+    # After release, second instance can now acquire
+    assert lock2.acquire() is True
+    lock2.release()

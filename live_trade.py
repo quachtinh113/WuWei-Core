@@ -106,6 +106,12 @@ def parse_args():
         action="store_true",
         help="Chỉ quét 1 chu kỳ hiện tại rồi thoát",
     )
+    parser.add_argument(
+        "--magic",
+        type=int,
+        default=260999,
+        help="MT5 Magic Number của instance bot (Default: 260999)",
+    )
     return parser.parse_args()
 
 
@@ -210,6 +216,69 @@ def build_order_comment(side: str, signal_channel: Any) -> str:
     return f"WuWei_{side.upper()[:4]}_{ch_clean}"[:31]
 
 
+class SingleInstanceLock:
+    """
+    Khóa tiến trình đơn theo Magic Number (OS-level non-blocking file lock):
+    Ngăn 2 tiến trình live bot dùng chung magic chạy song song gây trùng lệnh.
+    Tự động giải phóng bởi hệ điều hành nếu tiến trình bị crash.
+    """
+
+    def __init__(self, magic: int, lock_dir: Optional[Path] = None):
+        self.magic = int(magic)
+        self.lock_dir = lock_dir or CURRENT_DIR
+        self.lock_path = self.lock_dir / f"wuwei_magic_{self.magic}.lock"
+        self._fp = None
+
+    def acquire(self) -> bool:
+        self.lock_dir.mkdir(parents=True, exist_ok=True)
+        fp = open(self.lock_path, "a+", encoding="utf-8")
+        try:
+            fp.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                # Đảm bảo file có tối thiểu 1 byte để khóa vùng byte [0..1)
+                if fp.tell() == 0:
+                    fp.write(" ")
+                    fp.flush()
+                fp.seek(0)
+                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fp.seek(0)
+            fp.truncate()
+            fp.write(f"pid={os.getpid()} magic={self.magic} started_utc={datetime.now(timezone.utc).isoformat()}\n")
+            fp.flush()
+            self._fp = fp
+            return True
+        except OSError:
+            try:
+                fp.close()
+            except Exception:
+                pass
+            return False
+
+    def release(self) -> None:
+        if self._fp is None:
+            return
+        try:
+            self._fp.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self._fp.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                self._fp.close()
+            except Exception:
+                pass
+            self._fp = None
+
+
 def main():
     args = parse_args()
     console = Console()
@@ -235,6 +304,19 @@ def main():
     path = os.getenv("MT5_PATH", r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe")
 
     is_live_mode = not args.dry_run and os.getenv("LIVE_TRADING", "true").lower() in ("true", "1", "yes")
+    if not is_live_mode:
+        dashboard_json_path = CURRENT_DIR / "dashboard" / "telemetry_state_dryrun.json"
+
+    # Single-Instance Lock cho live mode theo Magic Number (ngăn 2 bot live chạy trùng)
+    instance_lock: Optional[SingleInstanceLock] = None
+    if is_live_mode:
+        instance_lock = SingleInstanceLock(magic=args.magic, lock_dir=CURRENT_DIR)
+        if not instance_lock.acquire():
+            console.print(
+                f"[bold red]✖ SINGLE-INSTANCE LOCK BLOCKED:[/] Đã có 1 tiến trình live bot khác dùng magic={args.magic} "
+                f"(lockfile: {instance_lock.lock_path}). Thoát để chống mở trùng lệnh!"
+            )
+            return
 
     # Khởi tạo Notifier
     notifier = TelegramNotifier()
@@ -256,11 +338,13 @@ def main():
     console.print(Panel(banner, border_style="cyan", title="Institutional Quantitative Suite"))
 
     # Khởi tạo MT5 Connector
-    connector = MT5Connector(login=login, password=password, server=server, path=path)
+    connector = MT5Connector(login=login, password=password, server=server, path=path, magic=args.magic)
     if not connector.connect():
         console.print("[bold red]❌ Failed to connect to MetaTrader 5. Retrying in 10s...[/]")
         time.sleep(10)
         if not connector.connect():
+            if instance_lock:
+                instance_lock.release()
             return
 
     # Khởi tạo các Engine & Allocator
@@ -732,7 +816,8 @@ def main():
                     f"Scan Cycle OK | Balance: ${current_balance:,.2f} | Equity: ${current_equity:,.2f} | "
                     f"Positions: {active_pos_count} | Triggered: {len(triggered_orders)}\n"
                 )
-                with open(CURRENT_DIR / "live_trade.log", "a", encoding="utf-8") as lf:
+                log_file = CURRENT_DIR / ("live_trade.log" if is_live_mode else "live_trade_dryrun.log")
+                with open(log_file, "a", encoding="utf-8") as lf:
                     lf.write(log_line)
             except Exception:
                 pass
@@ -772,6 +857,8 @@ def main():
         console.print("\n[bold yellow]Stopping WuWei Multi-Asset Live Runner gracefully...[/]")
     finally:
         connector.disconnect()
+        if instance_lock:
+            instance_lock.release()
 
 
 if __name__ == "__main__":
