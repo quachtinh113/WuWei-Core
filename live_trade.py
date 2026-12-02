@@ -369,12 +369,13 @@ def main():
     notifier = TelegramNotifier()
 
     banner = (
-        "[bold cyan]WUWEI CORE — FULL INSTITUTIONAL 4-STAGE PIPELINE (WEEK 48)[/bold cyan]\n"
+        f"[bold cyan]WUWEI CORE v{settings.system.version} — INSTITUTIONAL 4-STAGE PIPELINE[/bold cyan]\n"
         "[italic yellow]Triết lý Vô Vi x Định Lượng Robert Carver (pysystemtrade)[/italic yellow]\n\n"
-        f"  • [bold white]Process ID (PID):[/] [bold magenta]{os.getpid()}[/] | [bold white]Server Time / Local:[/] [bold cyan]{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}[/]\n"
+        f"  • [bold white]Process ID (PID):[/] [bold magenta]{os.getpid()}[/] | [bold white]UTC Time:[/] [bold cyan]{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}[/]\n"
         f"  • [bold white]Master Account:[/] [bold green]{login}[/] | [bold white]Server:[/] [bold green]{server}[/]\n"
         f"  • [bold white]Universe:[/] [bold yellow]{len(target_symbols)} Assets[/] ({', '.join(target_symbols[:6])}...)\n"
-        f"  • [bold white]Risk Sizing:[/] [bold green]{settings.risk.risk_per_trade_pct * 100:.2f}% Equity[/] | [bold white]Reversal Exit (DC10):[/] [bold green]{getattr(settings.signal, 'enable_reversal_exit', True)}[/]\n"
+        f"  • [bold white]Risk Sizing:[/] [bold green]{settings.risk.risk_per_trade_pct * 100:.2f}% Equity[/] | [bold white]Reversal Exit Mode:[/] [bold green]{getattr(settings.signal, 'reversal_exit_mode', 'intrabar')}[/]\n"
+        f"  • [bold white]Trailing ATR:[/] [bold green]{getattr(settings.risk, 'trailing_activation_atr_mult', 1.5)}/{getattr(settings.risk, 'trailing_dist_atr_mult', 1.5)} ({getattr(settings.risk, 'trailing_price_source', 'close')})[/] | [bold white]Magic:[/] [bold cyan]{args.magic}[/]\n"
         f"  • [bold white]Anti-Streak Cooldown:[/] [bold green]{getattr(settings.risk, 'anti_streak_cooldown_enabled', True)}[/] (Max {getattr(settings.risk, 'anti_streak_max_losses', 2)} losses/24h -> 12h cooldown)\n"
         f"  • [bold white]Stage 1 (Lifecycle):[/] [bold green]Active (Break-even, Trailing Stop, Reversal Exit)[/]\n"
         f"  • [bold white]Stage 2 (Allocation):[/] [bold green]Active (Correlation Filter, Metals Decoupled, Equity Cap <= 2)[/]\n"

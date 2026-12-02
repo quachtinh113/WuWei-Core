@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, field_validator
 
 class SystemConfig(BaseModel):
     name: str = "WuWei Core Quantitative Engine"
-    version: str = "1.0.0"
+    version: str = "1.1.0"
     philosophy: str = "Thuận theo tự nhiên / Vô vi - Pure Price Action Trend Riding"
     log_level: str = "INFO"
     structured_logging: bool = True
