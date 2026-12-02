@@ -375,3 +375,46 @@ def test_fix10_xagusd_excluded_from_active_universe():
     active = [s for s in settings.symbols.keys() if s.upper() not in excluded_upper]
     assert "XAGUSD" not in active
     assert "XAUUSD" in active
+
+
+# ==============================================================================
+# FIX 11: Never skip final closed H1 bar before market breaks (2026-11-28 04:00 VN)
+# ==============================================================================
+
+def test_fix11_no_missed_closed_bar_across_weekend_and_rollover_gaps():
+    from core.events import BarEvent
+    from live_trade import extract_unprocessed_closed_bars
+
+    def _bar(ts_utc: datetime, close: float) -> BarEvent:
+        return BarEvent(symbol="GBPUSD", timestamp=ts_utc, open=close, high=close + 0.001, low=close - 0.001, close=close, volume=100.0)
+
+    # Exact 2026-11-28 04:00 VN = 2026-11-27 21:00 UTC (final FX H1 bar before weekend close)
+    b_19 = _bar(datetime(2026, 11, 27, 19, 0, tzinfo=timezone.utc), 1.3110)
+    b_20 = _bar(datetime(2026, 11, 27, 20, 0, tzinfo=timezone.utc), 1.3105)
+    b_21 = _bar(datetime(2026, 11, 27, 21, 0, tzinfo=timezone.utc), 1.3100)  # 2026-11-28 04:00 VN!
+    b_mon_22 = _bar(datetime(2026, 11, 29, 22, 0, tzinfo=timezone.utc), 1.3095)  # Mon 05:00 VN
+    b_mon_23 = _bar(datetime(2026, 11, 29, 23, 0, tzinfo=timezone.utc), 1.3092)  # Mon 06:00 VN (forming)
+
+    last_closed = b_20.timestamp
+
+    # Scenario A: Friday 22:01 UTC (market closed, MT5 still returns [19:00, 20:00, 21:00])
+    # Old latest_bars[-2] only checked 20:00 and skipped 21:00! New logic MUST capture 21:00 immediately.
+    new_bars_a, curr_a = extract_unprocessed_closed_bars(
+        [b_19, b_20, b_21], last_closed, now_utc=datetime(2026, 11, 27, 22, 1, tzinfo=timezone.utc), timeframe_str="H1"
+    )
+    assert [b.timestamp for b in new_bars_a] == [b_21.timestamp]
+    assert curr_a is b_21
+
+    # Scenario B: Even if bot was offline over weekend and Monday poll returns [20:00, 21:00, 22:00, 23:00 (forming)],
+    # old latest_bars[-2] only fed 22:00 and permanently dropped 21:00! New logic MUST feed [21:00, 22:00] in order.
+    new_bars_b, curr_b = extract_unprocessed_closed_bars(
+        [b_20, b_21, b_mon_22, b_mon_23], last_closed, now_utc=datetime(2026, 11, 29, 23, 5, tzinfo=timezone.utc), timeframe_str="H1"
+    )
+    assert [b.timestamp for b in new_bars_b] == [b_21.timestamp, b_mon_22.timestamp]
+    assert curr_b is b_mon_23
+
+    # Scenario C: Normal mid-hour poll (23:10 UTC) with no newly closed bar -> empty list (no duplicate updates)
+    new_bars_c, _ = extract_unprocessed_closed_bars(
+        [b_20, b_21, b_mon_22, b_mon_23], b_mon_22.timestamp, now_utc=datetime(2026, 11, 29, 23, 10, tzinfo=timezone.utc), timeframe_str="H1"
+    )
+    assert new_bars_c == []

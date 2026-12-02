@@ -14,7 +14,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 from dotenv import load_dotenv
@@ -37,8 +37,8 @@ if hasattr(sys.stderr, "reconfigure"):
 load_dotenv(CURRENT_DIR / ".env")
 
 from config.settings import get_settings
-from core.events import SignalEvent
-from core.types import ExitReason, Position, PositionSide, RegimeState, SignalAction, SignalChannel
+from core.events import BarEvent, SignalEvent
+from core.types import ExitReason, Position, PositionSide, RegimeState, SignalAction, SignalChannel, ensure_utc
 from engines.execution_engine import ExecutionEngine
 from engines.portfolio_allocator import PortfolioAllocator, SECTOR_MAP
 from engines.regime_engine import RegimeEngine
@@ -214,6 +214,53 @@ def build_order_comment(side: str, signal_channel: Any) -> str:
     ch_val = getattr(signal_channel, "value", str(signal_channel or "NONE"))
     ch_clean = str(ch_val).replace("SignalChannel.", "").strip() or "NONE"
     return f"WuWei_{side.upper()[:4]}_{ch_clean}"[:31]
+
+
+TIMEFRAME_DURATIONS = {
+    "M1": timedelta(minutes=1),
+    "M5": timedelta(minutes=5),
+    "M15": timedelta(minutes=15),
+    "M30": timedelta(minutes=30),
+    "H1": timedelta(hours=1),
+    "H4": timedelta(hours=4),
+    "D1": timedelta(days=1),
+}
+
+
+def extract_unprocessed_closed_bars(
+    bars: List[BarEvent],
+    last_closed_ts: Optional[datetime],
+    now_utc: datetime,
+    timeframe_str: str = "H1",
+) -> tuple[List[BarEvent], Optional[BarEvent]]:
+    """
+    Trích xuất TOÀN BỘ các nến đã đóng chưa được nạp vào Engine theo thứ tự thời gian tăng dần,
+    chống bỏ sót nến cuối trước khoảng nghỉ thị trường (VD thứ Sáu 21:00 UTC / 04:00 VN trên FX)
+    hoặc khi có độ trễ/nhảy nhiều nến qua phiên mở cửa lại:
+      - Mọi nến bars[:-1] đều đã đóng.
+      - Nến cuối bars[-1] cũng được tính là đã đóng nếu now_utc >= bars[-1].timestamp + bar_duration
+        (xảy ra khi thị trường đóng cửa cuối tuần / rollover mà chưa mở nến mới).
+      - Lọc liên tục theo timestamp > last_closed_ts để không bao giờ bỏ lỡ bất kỳ nến nào.
+    """
+    if not bars:
+        return [], None
+
+    sorted_bars = sorted(bars, key=lambda b: ensure_utc(b.timestamp))
+    curr_bar = sorted_bars[-1]
+    bar_dur = TIMEFRAME_DURATIONS.get(timeframe_str.upper(), timedelta(hours=1))
+    now_u = ensure_utc(now_utc)
+
+    if now_u >= ensure_utc(curr_bar.timestamp) + bar_dur:
+        closed_candidates = sorted_bars
+    else:
+        closed_candidates = sorted_bars[:-1]
+
+    last_u = ensure_utc(last_closed_ts) if last_closed_ts is not None else None
+    unprocessed = [
+        b for b in closed_candidates
+        if last_u is None or ensure_utc(b.timestamp) > last_u
+    ]
+    return unprocessed, curr_bar
 
 
 class SingleInstanceLock:
@@ -398,16 +445,17 @@ def main():
     last_indicator_events: Dict[str, Any] = {}   # Trạng thái Donchian/ATR/Forecast gần nhất phục vụ Trailing & Bands
 
     # Warmup từng Symbol bằng 60 nến quá khứ (chỉ nạp các nến ĐÃ ĐÓNG hoàn chỉnh)
+    now_warmup_utc = datetime.now(timezone.utc)
     for sym in active_symbols:
         warmup_bars = connector.fetch_historical_bars(sym, timeframe_str=tf, count=60)
-        if warmup_bars and len(warmup_bars) >= 2:
-            completed_warmup = warmup_bars[:-1]
+        completed_warmup, _ = extract_unprocessed_closed_bars(warmup_bars, None, now_warmup_utc, timeframe_str=tf)
+        if completed_warmup:
             for b in completed_warmup:
                 reg_ev = regime_engines[sym].update(b)
                 sig_ev = signal_engines[sym].update(b, reg_ev, PositionSide.FLAT)
                 if sym in risk_engine.carver_vol_estimators:
                     risk_engine.carver_vol_estimators[sym].update(b.close)
-            last_closed_bar_times[sym] = completed_warmup[-1].timestamp
+            last_closed_bar_times[sym] = ensure_utc(completed_warmup[-1].timestamp)
             last_regime_events[sym] = reg_ev
             last_indicator_events[sym] = sig_ev
             # Cung cấp dữ liệu giá nến đóng cửa cho Allocator
@@ -471,26 +519,34 @@ def main():
             price_snapshot = {}
 
             # Quét từng tài sản trong danh mục
+            cycle_now_utc = datetime.now(timezone.utc)
             for sym in active_symbols:
-                latest_bars = connector.fetch_historical_bars(sym, timeframe_str=tf, count=3)
-                if not latest_bars or len(latest_bars) < 2:
+                # Lấy đủ 20 nến gần nhất để không bao giờ bỏ sót nến đóng qua khoảng nghỉ thị trường / reconnect
+                latest_bars = connector.fetch_historical_bars(sym, timeframe_str=tf, count=20)
+                if not latest_bars:
                     continue
 
-                last_completed = latest_bars[-2]
-                curr_bar = latest_bars[-1]
+                new_closed_bars, curr_bar = extract_unprocessed_closed_bars(
+                    latest_bars, last_closed_bar_times.get(sym), cycle_now_utc, timeframe_str=tf
+                )
+                if curr_bar is None:
+                    continue
+
                 price_snapshot[sym] = curr_bar.close
                 current_pos = open_positions.get(sym)
                 pos_side = current_pos.side if current_pos else PositionSide.FLAT
 
-                # 1. Chỉ nạp nến mới vào Engine khi nến H1 trước đó thực sự đóng cửa
-                if sym not in last_closed_bar_times or last_completed.timestamp > last_closed_bar_times[sym]:
-                    last_closed_bar_times[sym] = last_completed.timestamp
-                    reg_ev = regime_engines[sym].update(last_completed)
-                    sig_ev = signal_engines[sym].update(last_completed, reg_ev, pos_side)
-                    if sym in risk_engine.carver_vol_estimators:
-                        risk_engine.carver_vol_estimators[sym].update(last_completed.close)
-                    last_regime_events[sym] = reg_ev
-                    last_indicator_events[sym] = sig_ev
+                # 1. Nạp liên tục MỌI nến H1 đã đóng chưa xử lý theo đúng thứ tự thời gian (không bỏ sót qua gap/rollover)
+                if new_closed_bars:
+                    for closed_bar in new_closed_bars:
+                        last_closed_bar_times[sym] = ensure_utc(closed_bar.timestamp)
+                        reg_ev = regime_engines[sym].update(closed_bar)
+                        sig_ev = signal_engines[sym].update(closed_bar, reg_ev, pos_side)
+                        if sym in risk_engine.carver_vol_estimators:
+                            risk_engine.carver_vol_estimators[sym].update(closed_bar.close)
+                        last_regime_events[sym] = reg_ev
+                        last_indicator_events[sym] = sig_ev
+                    # Chỉ gắn tín hiệu vào lệnh 1-chu-kỳ từ nến đóng mới nhất (nếu thị trường đang mở)
                     last_signal_events[sym] = sig_ev
                 else:
                     reg_ev = last_regime_events.get(sym)
